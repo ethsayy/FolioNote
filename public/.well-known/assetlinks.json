@@ -1,11 +1,13 @@
 [
   {
-    "relation": ["delegate_permission/common.handle_all_urls"],
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
     "target": {
       "namespace": "android_app",
-      "package_name": "com.folionote.twa",
+      "package_name": "app.vercel.folio_note_chi.twa",
       "sha256_cert_fingerprints": [
-        "REPLACE_WITH_YOUR_PWABUILDER_SHA256_KEY"
+        "2D:2B:37:6E:DE:80:5F:01:F7:03:93:E1:6A:25:26:CE:C5:73:26:B9:FA:24:06:96:AF:B4:C9:D1:39:94:C7:E3"
       ]
     }
   }
