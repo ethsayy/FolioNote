@@ -20,6 +20,7 @@ import { createAuthRouter, type AuthRouterDeps } from './routes/auth';
 import { createFormattingRouter } from './routes/formatting';
 import { createNotesRouter, type NotesRouterDeps } from './routes/notes';
 import { createQuizzesRouter, type QuizzesRouterDeps } from './routes/quizzes';
+import { createSchoolRouter, type SchoolRouterDeps } from './routes/school';
 import { createUploadsRouter } from './routes/uploads';
 
 export interface CreateAppOptions {
@@ -31,6 +32,7 @@ export interface CreateAppOptions {
   quizzesRepo?: QuizzesRepository;
   quizzesDeps?: QuizzesRouterDeps;
   schoolRepo?: SchoolRepository;
+  schoolDeps?: SchoolRouterDeps;
   config?: ServerConfig;
 }
 
@@ -91,6 +93,13 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use(
     '/api',
     createQuizzesRouter(repo, notesRepo, quizzesRepo, config, options.quizzesDeps)
+  );
+  app.use(
+    '/api',
+    createSchoolRouter(repo, schoolRepo, config, {
+      ...options.schoolDeps,
+      notesRepo: options.schoolDeps?.notesRepo ?? notesRepo,
+    })
   );
   app.use('/api', createAdminRouter(repo, notesRepo, quizzesRepo, config));
 

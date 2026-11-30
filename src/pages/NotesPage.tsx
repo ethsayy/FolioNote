@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   CheckSquare,
   Download,
@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import type { NoteSummaryRecord, StudyGroupRecord } from '../shared/schemas';
+import { getSchoolNoteGroups } from '../features/school/schoolApi';
+import type { SchoolCourseNoteGroupLink } from '../features/school/schoolTypes';
 import { QuizConfigDialog } from '../components/QuizConfigDialog';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
@@ -24,12 +26,16 @@ import { CardSkeleton } from '../components/ui/Skeleton';
 type SortOption = 'newest' | 'oldest' | 'modified' | 'alpha';
 
 export function NotesPage() {
+  const [searchParams] = useSearchParams();
+  const initialGroupParam = searchParams.get('groupId');
+
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
-  const [activeGroup, setActiveGroup] = useState<string>('all');
+  const [activeGroup, setActiveGroup] = useState<string>(initialGroupParam || 'all');
 
   const [notes, setNotes] = useState<NoteSummaryRecord[]>([]);
   const [groups, setGroups] = useState<StudyGroupRecord[]>([]);
+  const [courseLinks, setCourseLinks] = useState<SchoolCourseNoteGroupLink[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -70,6 +76,21 @@ export function NotesPage() {
     [groups, activeGroup]
   );
 
+  const courseLinksByGroupId = useMemo(() => {
+    const map = new Map<string, SchoolCourseNoteGroupLink[]>();
+    for (const link of courseLinks) {
+      const existing = map.get(link.groupId) ?? [];
+      existing.push(link);
+      map.set(link.groupId, existing);
+    }
+    return map;
+  }, [courseLinks]);
+
+  const activeGroupLinkedCourses = useMemo(
+    () => (activeCustomGroup ? courseLinksByGroupId.get(activeCustomGroup.id) ?? [] : []),
+    [activeCustomGroup, courseLinksByGroupId]
+  );
+
   const loadLibrary = useCallback(async () => {
     setLoadError(null);
     const params = new URLSearchParams();
@@ -78,12 +99,14 @@ export function NotesPage() {
     params.set('sort', sortBy);
 
     try {
-      const [notesRes, groupsRes] = await Promise.all([
+      const [notesRes, groupsRes, schoolLinksRes] = await Promise.all([
         apiRequest<{ notes: NoteSummaryRecord[] }>(`/api/notes?${params.toString()}`),
         apiRequest<{ groups: StudyGroupRecord[] }>('/api/groups'),
+        getSchoolNoteGroups().catch(() => ({ links: [] as SchoolCourseNoteGroupLink[], groups: [] })),
       ]);
       setNotes(notesRes.notes);
       setGroups(groupsRes.groups);
+      setCourseLinks(schoolLinksRes.links);
 
       const visibleSet = new Set(notesRes.notes.map((n) => n.id));
       setSelectedIds((prev) => prev.filter((id) => visibleSet.has(id)));
@@ -428,6 +451,22 @@ export function NotesPage() {
                     {activeCustomGroup.name}
                   </span>
                 </span>
+                {activeGroupLinkedCourses.length > 0 ? (
+                  <span className="text-[var(--text-secondary)]">
+                    · Linked courses:{' '}
+                    {activeGroupLinkedCourses.map((c, idx) => (
+                      <span key={c.id}>
+                        {idx > 0 ? ', ' : ''}
+                        <Link
+                          to={`/school/courses/${c.courseId}`}
+                          className="font-medium text-[var(--accent-primary)] hover:underline"
+                        >
+                          {c.courseCode || c.courseName}
+                        </Link>
+                      </span>
+                    ))}
+                  </span>
+                ) : null}
                 <Button
                   variant="ghost"
                   size="sm"

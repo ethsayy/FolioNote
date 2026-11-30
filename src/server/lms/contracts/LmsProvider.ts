@@ -78,7 +78,13 @@ export interface LmsProvider {
   ): Promise<LmsAnnouncement[]>;
   listExternalLinks(
     credentials: LmsConnectionCredentials,
-    courseId: string
+    courseId: string,
+    prefetched?: {
+      modules?: LmsModule[];
+      syllabus?: LmsSyllabus | null;
+      pages?: LmsPage[];
+      announcements?: LmsAnnouncement[];
+    }
   ): Promise<LmsExternalLink[]>;
   fetchFileBytes(
     credentials: LmsConnectionCredentials,

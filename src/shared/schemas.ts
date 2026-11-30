@@ -709,5 +709,92 @@ export interface AdminSessionStatus {
   };
 }
 
+// ---------------------------------------------------------------------------
+// FolioNote 2.0 School / Canvas Integration (Safe Non-Secret DTOs & Schemas)
+// ---------------------------------------------------------------------------
 
+export const canvasManualConnectSchema = z.object({
+  institutionUrl: z
+    .string()
+    .trim()
+    .min(1, 'Canvas school URL is required.')
+    .max(512, 'Canvas URL is too long.'),
+  accessToken: z
+    .string()
+    .trim()
+    .min(8, 'Canvas personal access token is required.')
+    .max(1024, 'Canvas token exceeds maximum length.'),
+  acknowledgedSelfUseOnly: z.literal(true, {
+    message:
+      'Confirm that you are connecting only your own Canvas account in this private development environment.',
+  }),
+  runInitialSync: z.boolean().optional().default(false),
+});
+
+export type CanvasManualConnectRequest = z.infer<typeof canvasManualConnectSchema>;
+
+export const disconnectSchoolSchema = z.object({
+  purgeCache: z.boolean().default(true),
+});
+
+export type DisconnectSchoolRequest = z.infer<typeof disconnectSchoolSchema>;
+
+export interface SchoolConnectionCapabilities {
+  manualTokenEnabled: boolean;
+  oauthConfigured: boolean;
+  allowedHosts: string[];
+}
+
+export const schoolAiPreferencesSchema = z.object({
+  aiEstimatesEnabled: z.boolean(),
+  acknowledgeDisclosure: z.boolean().optional(),
+});
+
+export type SchoolAiPreferencesRequest = z.infer<typeof schoolAiPreferencesSchema>;
+
+export const requestAssignmentEstimateSchema = z
+  .object({
+    acknowledgeDisclosure: z.boolean().optional(),
+  })
+  .optional()
+  .default({});
+
+export type RequestAssignmentEstimateBody = z.infer<typeof requestAssignmentEstimateSchema>;
+
+export const studentEstimateOverrideSchema = z.union([
+  z.object({
+    clearOverride: z.literal(true),
+  }),
+  z
+    .object({
+      clearOverride: z.literal(false).optional(),
+      difficulty: z.coerce
+        .number()
+        .int('Difficulty must be a whole number between 1 and 5.')
+        .min(1, 'Difficulty must be between 1 and 5.')
+        .max(5, 'Difficulty must be between 1 and 5.'),
+      minMinutes: z.coerce
+        .number()
+        .int('Minimum minutes must be a whole number.')
+        .min(5, 'Minimum estimate must be at least 5 minutes.')
+        .max(1440, 'Minimum estimate cannot exceed 1,440 minutes (24 hours).'),
+      maxMinutes: z.coerce
+        .number()
+        .int('Maximum minutes must be a whole number.')
+        .min(5, 'Maximum estimate must be at least 5 minutes.')
+        .max(1440, 'Maximum estimate cannot exceed 1,440 minutes (24 hours).'),
+    })
+    .refine((val) => val.maxMinutes >= val.minMinutes, {
+      message: 'Maximum minutes must be greater than or equal to minimum minutes.',
+      path: ['maxMinutes'],
+    }),
+]);
+
+export type StudentEstimateOverrideRequest = z.infer<typeof studentEstimateOverrideSchema>;
+
+export const linkCourseNoteGroupSchema = z.object({
+  groupId: z.string().uuid('Select a valid study notes group.'),
+});
+
+export type LinkCourseNoteGroupRequest = z.infer<typeof linkCourseNoteGroupSchema>;
 

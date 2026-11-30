@@ -14,6 +14,10 @@ import { PrivacyPage } from './pages/PrivacyPage';
 import { QuizRunnerPage } from './pages/QuizRunnerPage';
 import { QuizzesPage } from './pages/QuizzesPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { SchoolAssignmentsPage } from './features/school/pages/SchoolAssignmentsPage';
+import { SchoolCourseDetailPage } from './features/school/pages/SchoolCourseDetailPage';
+import { SchoolCoursesPage } from './features/school/pages/SchoolCoursesPage';
+import { SchoolHomePage } from './features/school/pages/SchoolHomePage';
 
 function LoadingScreen() {
   return (
@@ -148,6 +152,38 @@ function AppRoutes() {
           element={
             <ProtectedRoute>
               <QuizRunnerPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/school"
+          element={
+            <ProtectedRoute>
+              <SchoolHomePage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/school/courses"
+          element={
+            <ProtectedRoute>
+              <SchoolCoursesPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/school/courses/:courseId"
+          element={
+            <ProtectedRoute>
+              <SchoolCourseDetailPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/school/assignments"
+          element={
+            <ProtectedRoute>
+              <SchoolAssignmentsPage />
             </ProtectedRoute>
           }
         />

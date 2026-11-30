@@ -407,3 +407,109 @@
   animation-delay: 1.4s;
 }
 
+/* Sanitized Canvas syllabus, page, announcement, and assignment description typography */
+.school-html-content {
+  color: var(--text-primary);
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.school-html-content > * + * {
+  margin-top: 0.75rem;
+}
+
+.school-html-content h1,
+.school-html-content h2,
+.school-html-content h3,
+.school-html-content h4 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-top: 1.25rem;
+}
+
+.school-html-content h1 {
+  font-size: 1.35rem;
+}
+
+.school-html-content h2 {
+  font-size: 1.15rem;
+  border-bottom: 1px solid var(--border-hairline);
+  padding-bottom: 0.3rem;
+}
+
+.school-html-content h3 {
+  font-size: 1rem;
+}
+
+.school-html-content ul {
+  list-style-type: disc;
+  padding-left: 1.35rem;
+}
+
+.school-html-content ol {
+  list-style-type: decimal;
+  padding-left: 1.35rem;
+}
+
+.school-html-content a {
+  color: var(--accent-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.school-html-content a:hover {
+  color: var(--accent-primary-hover);
+}
+
+.school-html-content blockquote {
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+  border-radius: 0.65rem;
+  padding: 0.75rem 1rem;
+  font-size: 0.9rem;
+}
+
+.school-html-content pre,
+.school-html-content code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  border-radius: 0.35rem;
+}
+
+.school-html-content code {
+  padding: 0.1rem 0.35rem;
+}
+
+.school-html-content pre {
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+}
+
+.school-html-content pre code {
+  border: none;
+  background: none;
+  padding: 0;
+}
+
+.school-html-content table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+  border: 1px solid var(--border-hairline);
+}
+
+.school-html-content th,
+.school-html-content td {
+  border: 1px solid var(--border-hairline);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+
+.school-html-content th {
+  background-color: var(--bg-subtle);
+  font-weight: 600;
+}
