@@ -56,7 +56,7 @@ export function QuizConfigDialog({
 
   const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>(initialNoteIds);
   const [quizTitle, setQuizTitle] = useState(defaultTitle);
-  const [questionCount, setQuestionCount] = useState(10);
+  const [questionCount, setQuestionCount] = useState(8);
   const [selectedTypes, setSelectedTypes] = useState<QuizQuestionTypeId[]>([
     'multiple_choice',
     'identification',
@@ -298,19 +298,26 @@ export function QuizConfigDialog({
           />
         </div>
 
-        <Slider
-          label="Number of questions"
-          min={5}
-          max={50}
-          value={questionCount}
-          unitLabel="questions"
-          disabled={generating}
-          onChange={(val) => {
-            resetIdempotency();
-            setErrorMessage(null);
-            setQuestionCount(val);
-          }}
-        />
+        <div className="space-y-1.5">
+          <Slider
+            label="Number of questions"
+            min={5}
+            max={50}
+            value={questionCount}
+            unitLabel="questions"
+            disabled={generating}
+            onChange={(val) => {
+              resetIdempotency();
+              setErrorMessage(null);
+              setQuestionCount(val);
+            }}
+          />
+          {questionCount > 15 ? (
+            <p className="text-xs text-[var(--text-secondary)]">
+              5–10 questions generate fastest; larger quizzes are split into parallel batches.
+            </p>
+          ) : null}
+        </div>
 
         <fieldset className="space-y-2.5" disabled={generating}>
           <legend className="text-sm font-medium text-[var(--text-primary)]">

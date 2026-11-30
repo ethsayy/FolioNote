@@ -73,6 +73,10 @@ BEGIN
       RETURN;
     ELSIF v_existing.status = 'reserved' THEN
       IF v_existing.created_at < (NOW() - INTERVAL '90 seconds') THEN
+        IF v_active_count >= p_daily_limit THEN
+          RETURN QUERY SELECT 'exhausted'::text, NULL::uuid, NULL::uuid, v_active_count;
+          RETURN;
+        END IF;
         UPDATE public.quiz_usage
         SET status = 'reserved', created_at = NOW(), quiz_id = NULL
         WHERE id = v_existing.id;
@@ -88,7 +92,7 @@ BEGIN
         RETURN;
       END IF;
       UPDATE public.quiz_usage
-      SET status = 'reserved', quiz_id = NULL
+      SET status = 'reserved', created_at = NOW(), quiz_id = NULL
       WHERE id = v_existing.id;
       RETURN QUERY SELECT 'reserved'::text, v_existing.id, NULL::uuid, v_active_count + 1;
       RETURN;

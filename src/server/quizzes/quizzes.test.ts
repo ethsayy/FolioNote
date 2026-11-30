@@ -20,6 +20,7 @@ import { GeminiUpstreamError } from '../ai/geminiClient';
 import {
   buildQuizSourcePayload,
   normalizeAndValidateQuizQuestions,
+  splitQuizBatchCounts,
 } from '../ai/quizGenerator';
 import { SlidingWindowRateLimiter } from '../auth/rateLimit';
 import { LocalDevAuthRepository } from '../db/localDevRepo';
@@ -800,7 +801,7 @@ test('Quizzes API releases quiz quota on Gemini failure and enforces sliding-win
     });
     assert.equal(okRes.status, 201);
 
-    // 3rd generation call within window hits sliding-window rate limiter (maxAttempts = 2)
+    // 3rd generation call within window hits sliding-window rate limit (maxAttempts = 2)
     const rateLimitedRes = await fetch(`${env.baseUrl}/api/quizzes/generate`, {
       method: 'POST',
       headers,
@@ -816,5 +817,63 @@ test('Quizzes API releases quiz quota on Gemini failure and enforces sliding-win
     assert.match(rateJson.error, /Too many quiz generation attempts/i);
   } finally {
     await env.cleanup();
+  }
+});
+
+test('splitQuizBatchCounts keeps <=12 questions in one batch and balances larger quizzes across parallel batches', () => {
+  assert.deepEqual(splitQuizBatchCounts(5), [5]);
+  assert.deepEqual(splitQuizBatchCounts(10), [10]);
+  assert.deepEqual(splitQuizBatchCounts(12), [12]);
+  assert.deepEqual(splitQuizBatchCounts(20), [10, 10]);
+  assert.deepEqual(splitQuizBatchCounts(50), [13, 13, 12, 12]);
+  const sum = splitQuizBatchCounts(37).reduce((a, b) => a + b, 0);
+  assert.equal(sum, 37);
+});
+
+test('LocalDevQuizzesRepository auto-expires stale (>90s) reserved quota slots in getQuizQuotaStatus and reserveQuizQuota', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-stale-quota-test-'));
+  try {
+    const repo = new LocalDevQuizzesRepository(path.join(tmpDir, 'quizzes'));
+    const userId = '11111111-1111-4111-8111-111111111111';
+    const t0 = new Date('2026-11-30T10:00:00.000Z');
+
+    const first = await repo.reserveQuizQuota({
+      userId,
+      dailyLimit: 1,
+      idempotencyKey: 'orphaned_timeout_key',
+      now: t0,
+    });
+    assert.equal(first.kind, 'reserved');
+
+    // Within 90s: counts toward quota and blocks duplicate key as in_progress
+    const t30s = new Date(t0.getTime() + 30_000);
+    const statusAt30s = await repo.getQuizQuotaStatus(userId, 1, t30s);
+    assert.equal(statusAt30s.usedToday, 1);
+    assert.equal(statusAt30s.remaining, 0);
+
+    const dupAt30s = await repo.reserveQuizQuota({
+      userId,
+      dailyLimit: 1,
+      idempotencyKey: 'orphaned_timeout_key',
+      now: t30s,
+    });
+    assert.equal(dupAt30s.kind, 'in_progress');
+
+    // After >90s: stale reservation is excluded from active quota and cleanly recycled
+    const t100s = new Date(t0.getTime() + 100_000);
+    const statusAt100s = await repo.getQuizQuotaStatus(userId, 1, t100s);
+    assert.equal(statusAt100s.usedToday, 0);
+    assert.equal(statusAt100s.remaining, 1);
+
+    const retryNewKey = await repo.reserveQuizQuota({
+      userId,
+      dailyLimit: 1,
+      idempotencyKey: 'fresh_retry_key',
+      now: t100s,
+    });
+    assert.equal(retryNewKey.kind, 'reserved');
+    assert.equal(retryNewKey.quota.usedToday, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

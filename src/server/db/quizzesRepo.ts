@@ -167,12 +167,16 @@ export class LocalDevQuizzesRepository implements QuizzesRepository {
 
   private buildQuotaStatusSync(userId: string, dailyLimit: number, now: Date): QuotaStatus {
     const dateKey = getUtcDateKey(now);
-    const usedToday = this.data.quizUsage.filter(
-      (u) =>
-        u.userId === userId &&
-        u.usageDateUtc === dateKey &&
-        (u.status === 'reserved' || u.status === 'succeeded')
-    ).length;
+    const staleCutoffMs = now.getTime() - 90_000;
+    const usedToday = this.data.quizUsage.filter((u) => {
+      if (u.userId !== userId || u.usageDateUtc !== dateKey) return false;
+      if (u.status === 'succeeded') return true;
+      if (u.status === 'reserved') {
+        const createdMs = u.createdAt ? Date.parse(u.createdAt) : 0;
+        return Number.isFinite(createdMs) && createdMs >= staleCutoffMs;
+      }
+      return false;
+    }).length;
 
     return {
       usedToday,
@@ -216,12 +220,15 @@ export class LocalDevQuizzesRepository implements QuizzesRepository {
         if (existing.status === 'reserved') {
           const ageMs = existing.createdAt ? now.getTime() - new Date(existing.createdAt).getTime() : 0;
           if (ageMs > 90_000) {
+            if (quota.usedToday >= input.dailyLimit) {
+              return { kind: 'exhausted', quota };
+            }
             existing.createdAt = now.toISOString();
             this.persist();
             return {
               kind: 'reserved',
               reservationId: existing.id,
-              quota,
+              quota: this.buildQuotaStatusSync(input.userId, input.dailyLimit, now),
             };
           }
           return { kind: 'in_progress', quota };
@@ -231,6 +238,7 @@ export class LocalDevQuizzesRepository implements QuizzesRepository {
             return { kind: 'exhausted', quota };
           }
           existing.status = 'reserved';
+          existing.createdAt = now.toISOString();
           existing.quizId = null;
           this.persist();
           return {
@@ -515,12 +523,13 @@ export class SupabaseQuizzesRepository implements QuizzesRepository {
     now: Date = new Date()
   ): Promise<QuotaStatus> {
     const dateKey = getUtcDateKey(now);
+    const staleCutoffIso = new Date(now.getTime() - 90_000).toISOString();
     const { count, error } = await this.client
       .from('quiz_usage')
       .select('id', { count: 'exact', head: true })
       .eq('user_id', userId)
       .eq('usage_date_utc', dateKey)
-      .in('status', ['reserved', 'succeeded']);
+      .or(`status.eq.succeeded,and(status.eq.reserved,created_at.gte.${staleCutoffIso})`);
 
     if (error) {
       if (this.isMissingMigration0004(error)) {

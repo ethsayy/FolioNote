@@ -68,7 +68,9 @@ export async function apiRequest<T>(
     const message =
       payload && typeof payload.error === 'string'
         ? payload.error
-        : `Request failed (${response.status}). Please try again.`;
+        : response.status === 504
+          ? 'The server request timed out (504). Try 5–10 questions or retry in a moment.'
+          : `Request failed (${response.status}). Please try again.`;
     throw new ApiError(
       message,
       response.status,
