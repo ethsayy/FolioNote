@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && esbuild src/server/vercelHandler.ts --bundle --platform=node --target=node20 --format=esm --packages=external --outfile=api/index.mjs",
+    "build": "vite build && node scripts/build-vercel.mjs",
     "start": "tsx server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js api/index.mjs",

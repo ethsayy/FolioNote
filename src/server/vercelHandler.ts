@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Request, Response } from 'express';
 import { createApp } from './app';
+import { DatabaseConfigurationError } from './db/supabaseError';
 
 let cachedApp: ReturnType<typeof createApp> | null = null;
 
@@ -21,7 +22,7 @@ export default async function handler(
     if (!cachedApp) {
       cachedApp = createApp();
     }
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       let settled = false;
       const done = () => {
         if (!settled) {
@@ -32,11 +33,26 @@ export default async function handler(
       res.on('finish', done);
       res.on('close', done);
       res.on('error', done);
-      cachedApp!(req as Request, res as Response);
+      try {
+        cachedApp!(req as Request, res as Response);
+      } catch (dispatchError) {
+        if (!settled) {
+          settled = true;
+          reject(dispatchError);
+        }
+      }
     });
   } catch (error) {
     const message =
       error instanceof Error ? error.message : 'Server configuration error.';
-    sendJsonError(res, 503, message);
+    const statusCode =
+      error instanceof DatabaseConfigurationError
+        ? error.statusCode
+        : /Missing required production environment variables|Invalid environment configuration/i.test(
+              message
+            )
+          ? 503
+          : 500;
+    sendJsonError(res, statusCode, message);
   }
 }

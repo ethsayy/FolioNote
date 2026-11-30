@@ -109,7 +109,11 @@ export function createApp(options: CreateAppOptions = {}) {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
     if (err instanceof DatabaseConfigurationError) {
       if (config.nodeEnv !== 'test') {
         console.error('[supabase config error]', err.message);
