@@ -1,5 +1,32 @@
 import type { TiptapDoc, TiptapMark, TiptapNode } from './schemas';
 
+const ALLOWED_NOTE_IMAGE_HOSTS = new Set([
+  'upload.wikimedia.org',
+  'thumb.wikimedia.org',
+]);
+
+const ALLOWED_IMAGE_EXTENSIONS = /\.(png|jpg|jpeg|gif|webp)$/i;
+
+export function isAllowedNoteImageUrl(rawUrl: unknown): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2_048) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port && parsed.port !== '443') return false;
+  if (!ALLOWED_NOTE_IMAGE_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+  if (!ALLOWED_IMAGE_EXTENSIONS.test(parsed.pathname)) return false;
+  return true;
+}
+
 const ALLOWED_NODE_TYPES = new Set([
   'doc',
   'paragraph',
@@ -10,6 +37,7 @@ const ALLOWED_NODE_TYPES = new Set([
   'blockquote',
   'hardBreak',
   'horizontalRule',
+  'image',
   'table',
   'tableRow',
   'tableHeader',
@@ -70,6 +98,15 @@ function sanitizeAttrs(
     if (Number.isInteger(start) && start >= 1 && start <= 9999) {
       clean.start = start;
     }
+  } else if (nodeType === 'image') {
+    if (isAllowedNoteImageUrl(attrs.src)) {
+      clean.src = String(attrs.src).trim();
+    }
+    const rawAlt = typeof attrs.alt === 'string' ? attrs.alt.trim().slice(0, 300) : '';
+    clean.alt = rawAlt || 'Topic reference image';
+    if (typeof attrs.caption === 'string' && attrs.caption.trim()) {
+      clean.caption = attrs.caption.trim().slice(0, 300);
+    }
   } else if (nodeType === 'tableCell' || nodeType === 'tableHeader') {
     const colspan = Number(attrs.colspan);
     if (Number.isInteger(colspan) && colspan >= 1 && colspan <= 20) {
@@ -113,6 +150,13 @@ function sanitizeNode(
 
   const node: TiptapNode = { type: rawType };
   const attrs = sanitizeAttrs(rawType, candidate.attrs);
+  if (rawType === 'image') {
+    if (!attrs || typeof attrs.src !== 'string') {
+      return null;
+    }
+    node.attrs = attrs;
+    return node;
+  }
   if (attrs) {
     node.attrs = attrs;
   }

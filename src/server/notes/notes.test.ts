@@ -10,9 +10,13 @@ import {
   studyNoteToTiptapDoc,
 } from '../../shared/noteFormat';
 import type { StudyNote, TiptapDoc } from '../../shared/schemas';
-import { sanitizeTiptapDoc } from '../../shared/tiptapSanitizer';
+import { isAllowedNoteImageUrl, sanitizeTiptapDoc } from '../../shared/tiptapSanitizer';
 import { createApp } from '../app';
 import { GeminiUpstreamError } from '../ai/geminiClient';
+import {
+  cleanWikimediaThumbnailUrl,
+  selectBestWikipediaCandidate,
+} from '../ai/imageResolver';
 import { normalizeRawStudyNoteResponse } from '../ai/noteGenerator';
 import { buildSourceChunks } from '../ai/sourceChunker';
 import { LocalDevAuthRepository } from '../db/localDevRepo';
@@ -894,6 +898,204 @@ test('Phase 5 end-to-end: editor save + DOCX sync, 409 conflict, group rename/de
       (await fetch(`${baseUrl}/api/notes/${note1.id}`, { headers: { Cookie: cookieA } })).status,
       404
     );
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('imageResolver and sanitizer strictly enforce Wikimedia allowlist and topic relevance', () => {
+  assert.equal(
+    isAllowedNoteImageUrl(
+      'https://thumb.wikimedia.org/wikipedia/commons/thumb/7/78/250_mL_Erlenmeyer_flask.jpg/960px-250_mL_Erlenmeyer_flask.jpg'
+    ),
+    true
+  );
+  assert.equal(isAllowedNoteImageUrl('http://upload.wikimedia.org/a.png'), false);
+  assert.equal(isAllowedNoteImageUrl('https://evil.example.com/photo.jpg'), false);
+  assert.equal(isAllowedNoteImageUrl('javascript:alert(1)'), false);
+
+  const cleaned = cleanWikimediaThumbnailUrl(
+    'https://thumb.wikimedia.org/wikipedia/commons/thumb/3/3b/Animal_mitochondrion_diagram_en.svg/960px-Animal_mitochondrion_diagram_en.svg.png?utm_source=en.wikipedia.org&utm_campaign=api'
+  );
+  assert.equal(
+    cleaned,
+    'https://thumb.wikimedia.org/wikipedia/commons/thumb/3/3b/Animal_mitochondrion_diagram_en.svg/960px-Animal_mitochondrion_diagram_en.svg.png'
+  );
+
+  // Ranks exact item above X-Files episode and inventor portrait
+  const selected = selectBestWikipediaCandidate('Erlenmeyer flask', [
+    {
+      index: 3,
+      title: 'Emil Erlenmeyer',
+      description: 'German chemist (1825–1909)',
+      pageimage: 'Richard_August_Carl_Emil_Erlenmeyer-1.jpeg',
+      thumbnail: {
+        source: 'https://upload.wikimedia.org/wikipedia/commons/0/09/Richard_August_Carl_Emil_Erlenmeyer-1.jpeg',
+        width: 398,
+        height: 529,
+      },
+    },
+    {
+      index: 2,
+      title: 'The Erlenmeyer Flask',
+      description: '24th episode of the 1st season of The X-Files',
+      pageimage: 'X_files.jpg',
+      thumbnail: {
+        source: 'https://upload.wikimedia.org/wikipedia/commons/1/11/X_files.jpg',
+        width: 500,
+        height: 400,
+      },
+    },
+    {
+      index: 1,
+      title: 'Erlenmeyer flask',
+      description: 'Laboratory flask with a flat bottom',
+      pageimage: '250_mL_Erlenmeyer_flask.jpg',
+      thumbnail: {
+        source:
+          'https://thumb.wikimedia.org/wikipedia/commons/thumb/7/78/250_mL_Erlenmeyer_flask.jpg/960px-250_mL_Erlenmeyer_flask.jpg?utm_source=en.wikipedia.org',
+        width: 800,
+        height: 1187,
+      },
+    },
+  ]);
+  assert.ok(selected);
+  assert.equal(selected.title, 'Erlenmeyer flask');
+  assert.equal(
+    selected.imageUrl,
+    'https://thumb.wikimedia.org/wikipedia/commons/thumb/7/78/250_mL_Erlenmeyer_flask.jpg/960px-250_mL_Erlenmeyer_flask.jpg'
+  );
+
+  // Sanitizer keeps allowlisted image node and strips untrusted hosts
+  const sanitized = sanitizeTiptapDoc({
+    type: 'doc',
+    content: [
+      {
+        type: 'image',
+        attrs: {
+          src: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/7/78/250_mL_Erlenmeyer_flask.jpg/960px-250_mL_Erlenmeyer_flask.jpg',
+          alt: 'Erlenmeyer flask',
+          caption: 'Conical laboratory flask with flat base',
+        },
+      },
+      {
+        type: 'image',
+        attrs: {
+          src: 'https://untrusted.example.com/tracker.png',
+          alt: 'Untrusted',
+        },
+      },
+    ],
+  });
+  assert.equal(sanitized.content.length, 1);
+  assert.equal(sanitized.content[0].type, 'image');
+  assert.equal(sanitized.content[0].attrs?.alt, 'Erlenmeyer flask');
+});
+
+test('POST /api/notes/generate forwards includeImages toggle and persists allowlisted image nodes', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-img-toggle-'));
+  const authRepo = new LocalDevAuthRepository(path.join(tmpDir, 'auth.json'));
+  const workspaceRepo = new LocalDevWorkspaceRepository(path.join(tmpDir, 'ws'));
+  const notesRepo = new LocalDevNotesRepository(path.join(tmpDir, 'notes'));
+  const config = loadServerConfig({
+    NODE_ENV: 'test',
+    APP_URL: 'http://127.0.0.1:3000',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+  });
+
+  let seenIncludeImages: boolean | undefined;
+  const app = createApp({
+    repo: authRepo,
+    workspaceRepo,
+    notesRepo,
+    config,
+    notesDeps: {
+      generateStudyNote: async (input) => {
+        seenIncludeImages = input.includeImages;
+        return {
+          version: 1,
+          title: input.title,
+          subject: 'Chemistry Lab',
+          sections: [
+            {
+              heading: 'Glassware',
+              level: 1,
+              blocks: [
+                { type: 'paragraph', text: 'An Erlenmeyer flask is used for swirling solutions.' },
+                ...(input.includeImages
+                  ? [
+                      {
+                        type: 'image' as const,
+                        src: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/7/78/250_mL_Erlenmeyer_flask.jpg/960px-250_mL_Erlenmeyer_flask.jpg',
+                        alt: 'Erlenmeyer flask',
+                        caption: '250 mL Erlenmeyer flask',
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          ],
+        };
+      },
+    },
+  });
+
+  const server = app.listen(0);
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const reg = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'img_tester',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(reg.status, 201);
+    const cookie = (reg.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const intentRes = await fetch(`${baseUrl}/api/uploads/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookie },
+      body: JSON.stringify({
+        purpose: 'source_material',
+        fileName: 'lab.txt',
+        mimeType: 'text/plain',
+        sizeBytes: 32,
+      }),
+    });
+    const intent = (await intentRes.json()) as {
+      upload: { id: string };
+      uploadTarget: { uploadUrl: string };
+    };
+    await fetch(`${baseUrl}${intent.uploadTarget.uploadUrl}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'text/plain', 'X-Requested-With': 'FolioNote', Cookie: cookie },
+      body: 'Erlenmeyer flask titration lab.',
+    });
+
+    const genRes = await fetch(`${baseUrl}/api/notes/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookie },
+      body: JSON.stringify({
+        title: 'Lab Glassware',
+        formattingProfileId: 'default-study-notes',
+        translateToEnglish: false,
+        includeImages: true,
+        idempotencyKey: 'img_toggle_key_1',
+        sources: [{ uploadId: intent.upload.id, fileName: 'lab.txt', text: 'Erlenmeyer flask titration lab.' }],
+      }),
+    });
+    assert.equal(genRes.status, 201);
+    assert.equal(seenIncludeImages, true);
+    const data = (await genRes.json()) as { note: { editorJson: TiptapDoc } };
+    assert.ok(data.note.editorJson.content.some((node) => node.type === 'image'));
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

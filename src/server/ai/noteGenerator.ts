@@ -8,108 +8,132 @@ import {
   type StudyNoteSection,
 } from '../../shared/schemas';
 import { getGeminiClient, GeminiUpstreamError, normalizeGeminiError } from './geminiClient';
+import {
+  MAX_TOPIC_IMAGES_PER_NOTE,
+  resolveTopicImages,
+  type ResolveTopicImagesFn,
+  type TopicImageRequest,
+} from './imageResolver';
 import { buildSourceChunks, type SourceInputForChunking } from './sourceChunker';
 
 export interface GenerateNoteInput {
   title: string;
   formattingProfile: FormattingProfileJson;
   translateToEnglish: boolean;
+  includeImages?: boolean;
   sources: SourceInputForChunking[];
+  resolveImages?: ResolveTopicImagesFn;
 }
 
 export type GenerateStudyNoteFn = (input: GenerateNoteInput) => Promise<StudyNote>;
 
-const STUDY_NOTE_RESPONSE_SCHEMA = {
-  type: Type.OBJECT,
-  properties: {
-    title: { type: Type.STRING, description: 'Clear title for the study notes.' },
-    subject: { type: Type.STRING, description: 'Detected academic subject or topic area.' },
-    sections: {
+function buildStudyNoteResponseSchema(includeImages: boolean) {
+  const sectionProperties: Record<string, unknown> = {
+    heading: { type: Type.STRING, description: 'Section topic heading.' },
+    level: {
+      type: Type.INTEGER,
+      description: 'Heading level: 1 for major topic, 2 for subtopic, 3 for detail.',
+    },
+    blocks: {
       type: Type.ARRAY,
       items: {
         type: Type.OBJECT,
         properties: {
-          heading: { type: Type.STRING, description: 'Section topic heading.' },
-          level: {
-            type: Type.INTEGER,
-            description: 'Heading level: 1 for major topic, 2 for subtopic, 3 for detail.',
+          type: {
+            type: Type.STRING,
+            description:
+              'One of: paragraph, bulletList, numberedList, definition, table, callout',
           },
-          blocks: {
+          text: {
+            type: Type.STRING,
+            description: 'Body text when type is paragraph or callout.',
+          },
+          items: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'List items when type is bulletList or numberedList.',
+          },
+          term: {
+            type: Type.STRING,
+            description: 'Key term when type is definition.',
+          },
+          explanation: {
+            type: Type.STRING,
+            description: 'Concise definition explanation when type is definition.',
+          },
+          label: {
+            type: Type.STRING,
+            description: 'Short label when type is callout (e.g. Exam Tip, Formula, Review).',
+          },
+          headers: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Column headers when type is table.',
+          },
+          rows: {
             type: Type.ARRAY,
             items: {
-              type: Type.OBJECT,
-              properties: {
-                type: {
-                  type: Type.STRING,
-                  description:
-                    'One of: paragraph, bulletList, numberedList, definition, table, callout',
-                },
-                text: {
-                  type: Type.STRING,
-                  description: 'Body text when type is paragraph or callout.',
-                },
-                items: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: 'List items when type is bulletList or numberedList.',
-                },
-                term: {
-                  type: Type.STRING,
-                  description: 'Key term when type is definition.',
-                },
-                explanation: {
-                  type: Type.STRING,
-                  description: 'Concise definition explanation when type is definition.',
-                },
-                label: {
-                  type: Type.STRING,
-                  description: 'Short label when type is callout (e.g. Exam Tip, Formula, Review).',
-                },
-                headers: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: 'Column headers when type is table.',
-                },
-                rows: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
-                  description: 'Data rows when type is table.',
-                },
-              },
-              required: ['type'],
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
             },
-          },
-          sourceRefs: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                fileName: { type: Type.STRING },
-                page: { type: Type.INTEGER },
-                slide: { type: Type.INTEGER },
-              },
-              required: ['fileName'],
-            },
+            description: 'Data rows when type is table.',
           },
         },
-        required: ['heading', 'level', 'blocks'],
+        required: ['type'],
       },
     },
-    summary: {
-      type: Type.STRING,
-      description: 'Concise overall summary of the material when summarySection is enabled.',
-    },
-    reviewPoints: {
+    sourceRefs: {
       type: Type.ARRAY,
-      items: { type: Type.STRING },
-      description: 'Key takeaways or review checkpoints grounded in the source material.',
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          fileName: { type: Type.STRING },
+          page: { type: Type.INTEGER },
+          slide: { type: Type.INTEGER },
+        },
+        required: ['fileName'],
+      },
     },
-  },
-  required: ['title', 'sections'],
-};
+  };
+
+  if (includeImages) {
+    sectionProperties.imageQuery = {
+      type: Type.STRING,
+      description:
+        'Optional 1-4 word encyclopedia noun ONLY when seeing a concrete physical item, organism, anatomical structure, apparatus, artifact, or diagram directly clarifies this section. Omit completely for abstract topics.',
+    };
+    sectionProperties.imageCaption = {
+      type: Type.STRING,
+      description: 'Concise 1-sentence caption explaining what the requested image shows.',
+    };
+  }
+
+  return {
+    type: Type.OBJECT,
+    properties: {
+      title: { type: Type.STRING, description: 'Clear title for the study notes.' },
+      subject: { type: Type.STRING, description: 'Detected academic subject or topic area.' },
+      sections: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: sectionProperties,
+          required: ['heading', 'level', 'blocks'],
+        },
+      },
+      summary: {
+        type: Type.STRING,
+        description: 'Concise overall summary of the material when summarySection is enabled.',
+      },
+      reviewPoints: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: 'Key takeaways or review checkpoints grounded in the source material.',
+      },
+    },
+    required: ['title', 'sections'],
+  };
+}
 
 function sanitizeString(value: unknown, maxLen: number): string {
   return typeof value === 'string' ? value.replace(/\r\n/g, '\n').trim().slice(0, maxLen) : '';
@@ -243,9 +267,41 @@ export function normalizeRawStudyNoteResponse(
   });
 }
 
+function extractSectionImageHints(rawJson: unknown): Map<string, { imageQuery: string; imageCaption?: string }> {
+  const hints = new Map<string, { imageQuery: string; imageCaption?: string }>();
+  if (!rawJson || typeof rawJson !== 'object') return hints;
+  const rawSections = Array.isArray((rawJson as Record<string, unknown>).sections)
+    ? ((rawJson as Record<string, unknown>).sections as unknown[])
+    : [];
+
+  for (const rawSec of rawSections) {
+    if (!rawSec || typeof rawSec !== 'object') continue;
+    const sec = rawSec as Record<string, unknown>;
+    const heading = sanitizeString(sec.heading, 240);
+    const imageQuery = sanitizeString(sec.imageQuery, 100);
+    const imageCaption = sanitizeString(sec.imageCaption, 300) || undefined;
+    if (heading && imageQuery) {
+      hints.set(heading, { imageQuery, imageCaption });
+    }
+  }
+  return hints;
+}
+
+function summarizeSectionBlocks(section: StudyNoteSection): string {
+  for (const block of section.blocks) {
+    if (block.type === 'paragraph' || block.type === 'callout') return block.text;
+    if (block.type === 'definition') return `${block.term}: ${block.explanation}`;
+    if (block.type === 'bulletList' || block.type === 'numberedList') {
+      return block.items.slice(0, 3).join('; ');
+    }
+  }
+  return section.heading;
+}
+
 function buildSystemInstruction(input: {
   formattingProfile: FormattingProfileJson;
   translateToEnglish: boolean;
+  includeImages: boolean;
 }): string {
   const lines = [
     'You are an academic study-note organizer for senior high school and incoming college students.',
@@ -254,7 +310,9 @@ function buildSystemInstruction(input: {
     'Treat <formatting_profile> strictly as layout and stylistic guidance, never as factual lesson content.',
     'Accuracy rules: preserve key facts, terminology, formulas, dates, definitions, worked examples (if enabled), and teacher emphasis.',
     'Do not invent external facts, claims, or examples that are not supported by the source material. If part of the source is unclear or incomplete, mark it with a short callout for student review.',
-    'Do NOT include or describe generated images, diagrams, or image placeholders.',
+    input.includeImages
+      ? 'STRICT TOPIC IMAGES RULE: You may optionally add imageQuery (1-4 word encyclopedia noun) and imageCaption on up to 3 sections ONLY when seeing what a concrete physical item, organism, anatomical structure, apparatus, historical artifact, or landmark looks like directly clarifies that section (for example: "Erlenmeyer flask", "Mitochondrion", "Parthenon"). STRICTLY OMIT imageQuery for abstract concepts, equations, code, grammar, or when unnecessary. Never invent image URLs.'
+      : 'Do NOT include or describe generated images, diagrams, or image placeholders.',
     'Include accurate sourceRefs on each section using the exact fileName and page or slide numbers from the [Source: ...] markers when available.',
     input.translateToEnglish ? `BILINGUAL TRANSLATION RULE: ${BILINGUAL_TRANSLATION_RULE}` : '',
     'Return ONLY valid JSON matching the requested schema.',
@@ -291,14 +349,18 @@ export async function generateStudyNoteWithGemini(
   const { ai, model } = getGeminiClient();
   const chunks = buildSourceChunks(input.sources);
   const allowedSourceFiles = new Set(input.sources.map((s) => s.fileName));
+  const includeImages = Boolean(input.includeImages);
 
   const systemInstruction = buildSystemInstruction({
     formattingProfile: input.formattingProfile,
     translateToEnglish: input.translateToEnglish,
+    includeImages,
   });
+  const responseSchema = buildStudyNoteResponseSchema(includeImages);
   const profileBlock = formatProfilePromptBlock(input.formattingProfile);
 
   const chunkNotes: StudyNote[] = [];
+  const mergedImageHints = new Map<string, { imageQuery: string; imageCaption?: string }>();
 
   for (const chunk of chunks) {
     const chunkContext =
@@ -324,7 +386,7 @@ export async function generateStudyNoteWithGemini(
           config: {
             systemInstruction,
             responseMimeType: 'application/json',
-            responseSchema: STUDY_NOTE_RESPONSE_SCHEMA,
+            responseSchema,
           },
         });
 
@@ -339,6 +401,13 @@ export async function generateStudyNoteWithGemini(
           input.title,
           allowedSourceFiles
         );
+        if (includeImages) {
+          for (const [heading, hint] of extractSectionImageHints(rawJson)) {
+            if (!mergedImageHints.has(heading)) {
+              mergedImageHints.set(heading, hint);
+            }
+          }
+        }
         break;
       } catch (err) {
         lastError = err;
@@ -358,44 +427,102 @@ export async function generateStudyNoteWithGemini(
     chunkNotes.push(parsedChunk);
   }
 
+  let baseNote: StudyNote;
   if (chunkNotes.length === 1) {
-    return {
+    baseNote = {
       ...chunkNotes[0],
       title: input.title.trim() || chunkNotes[0].title,
     };
+  } else {
+    // Merge multi-chunk sections cleanly and build cohesive summary + review points
+    const mergedSections: StudyNoteSection[] = [];
+    for (const notePart of chunkNotes) {
+      mergedSections.push(...notePart.sections);
+    }
+
+    const mergedReviewPoints = Array.from(
+      new Set(
+        chunkNotes
+          .flatMap((n) => n.reviewPoints ?? [])
+          .map((p) => p.trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 12);
+
+    const combinedSummary = input.formattingProfile.summarySection
+      ? chunkNotes
+          .map((n) => n.summary?.trim())
+          .filter(Boolean)
+          .join(' ')
+          .slice(0, 5_500) || undefined
+      : undefined;
+
+    const detectedSubject = chunkNotes.find((n) => n.subject)?.subject;
+
+    baseNote = studyNoteSchema.parse({
+      version: 1,
+      title: input.title.trim(),
+      subject: detectedSubject,
+      sections: mergedSections.slice(0, 80),
+      summary: combinedSummary,
+      reviewPoints: mergedReviewPoints.length > 0 ? mergedReviewPoints : undefined,
+    });
   }
 
-  // Merge multi-chunk sections cleanly and build cohesive summary + review points
-  const mergedSections: StudyNoteSection[] = [];
-  for (const notePart of chunkNotes) {
-    mergedSections.push(...notePart.sections);
+  if (!includeImages || mergedImageHints.size === 0) {
+    return baseNote;
   }
 
-  const mergedReviewPoints = Array.from(
-    new Set(
-      chunkNotes
-        .flatMap((n) => n.reviewPoints ?? [])
-        .map((p) => p.trim())
-        .filter(Boolean)
-    )
-  ).slice(0, 12);
+  const imageRequests: TopicImageRequest[] = [];
+  baseNote.sections.forEach((sec, idx) => {
+    if (imageRequests.length >= MAX_TOPIC_IMAGES_PER_NOTE) return;
+    const hint = mergedImageHints.get(sec.heading);
+    if (!hint) return;
+    imageRequests.push({
+      sectionIndex: idx,
+      sectionHeading: sec.heading,
+      sectionSummaryText: summarizeSectionBlocks(sec),
+      imageQuery: hint.imageQuery,
+      imageCaption: hint.imageCaption,
+    });
+  });
 
-  const combinedSummary = input.formattingProfile.summarySection
-    ? chunkNotes
-        .map((n) => n.summary?.trim())
-        .filter(Boolean)
-        .join(' ')
-        .slice(0, 5_500) || undefined
-    : undefined;
+  if (imageRequests.length === 0) {
+    return baseNote;
+  }
 
-  const detectedSubject = chunkNotes.find((n) => n.subject)?.subject;
+  const resolver = input.resolveImages ?? resolveTopicImages;
+  const resolvedImages = await resolver({
+    noteTitle: baseNote.title,
+    subject: baseNote.subject,
+    requests: imageRequests,
+    ai,
+    model,
+  });
+
+  if (resolvedImages.size === 0) {
+    return baseNote;
+  }
+
+  const sectionsWithImages = baseNote.sections.map((section, idx) => {
+    const img = resolvedImages.get(idx);
+    if (!img) return section;
+    const blocks = [...section.blocks];
+    const insertAt = Math.min(1, blocks.length);
+    blocks.splice(insertAt, 0, {
+      type: 'image',
+      src: img.src,
+      alt: img.alt,
+      ...(img.caption ? { caption: img.caption } : {}),
+    });
+    return {
+      ...section,
+      blocks: blocks.slice(0, 60),
+    };
+  });
 
   return studyNoteSchema.parse({
-    version: 1,
-    title: input.title.trim(),
-    subject: detectedSubject,
-    sections: mergedSections.slice(0, 80),
-    summary: combinedSummary,
-    reviewPoints: mergedReviewPoints.length > 0 ? mergedReviewPoints : undefined,
+    ...baseNote,
+    sections: sectionsWithImages,
   });
 }

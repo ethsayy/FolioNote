@@ -1,5 +1,12 @@
 import { useEffect } from 'react';
-import { EditorContent, useEditor } from '@tiptap/react';
+import { mergeAttributes, Node } from '@tiptap/core';
+import {
+  EditorContent,
+  NodeViewWrapper,
+  ReactNodeViewRenderer,
+  useEditor,
+  type ReactNodeViewProps,
+} from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import { Table } from '@tiptap/extension-table';
 import { TableCell } from '@tiptap/extension-table-cell';
@@ -26,9 +33,77 @@ import {
   Trash2,
   Underline as UnderlineIcon,
   Undo2,
+  X,
 } from 'lucide-react';
 import type { TiptapDoc } from '../shared/schemas';
-import { sanitizeTiptapDoc } from '../shared/tiptapSanitizer';
+import { isAllowedNoteImageUrl, sanitizeTiptapDoc } from '../shared/tiptapSanitizer';
+
+function StudyImageNodeView({ node, deleteNode, editor }: ReactNodeViewProps) {
+  const src = typeof node.attrs.src === 'string' ? node.attrs.src : '';
+  const alt = typeof node.attrs.alt === 'string' ? node.attrs.alt : 'Topic reference image';
+  const caption = typeof node.attrs.caption === 'string' ? node.attrs.caption : '';
+
+  if (!isAllowedNoteImageUrl(src)) {
+    return <NodeViewWrapper className="hidden" />;
+  }
+
+  return (
+    <NodeViewWrapper className="my-4">
+      <figure className="relative overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+        {editor.isEditable ? (
+          <button
+            type="button"
+            onClick={deleteNode}
+            aria-label="Remove image"
+            title="Remove image"
+            className="absolute top-2 right-2 inline-flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 text-[var(--text-secondary)] shadow-xs hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        ) : null}
+        <img
+          src={src}
+          alt={alt}
+          referrerPolicy="no-referrer"
+          className="mx-auto max-h-80 w-auto max-w-full rounded-lg object-contain"
+        />
+        {caption ? (
+          <figcaption className="mt-2 text-center text-xs leading-relaxed text-[var(--text-secondary)]">
+            {caption}
+          </figcaption>
+        ) : null}
+      </figure>
+    </NodeViewWrapper>
+  );
+}
+
+const StudyImageExtension = Node.create({
+  name: 'image',
+  group: 'block',
+  atom: true,
+  selectable: true,
+  draggable: false,
+
+  addAttributes() {
+    return {
+      src: { default: null },
+      alt: { default: 'Topic reference image' },
+      caption: { default: null },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'img[src]' }];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['img', mergeAttributes(HTMLAttributes)];
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(StudyImageNodeView);
+  },
+});
 
 interface TiptapNoteEditorProps {
   initialDoc: TiptapDoc;
@@ -94,6 +169,7 @@ export function TiptapNoteEditor({
       TableRow,
       TableHeader,
       TableCell,
+      StudyImageExtension,
     ],
     content: initialDoc,
     editable: !disabled,

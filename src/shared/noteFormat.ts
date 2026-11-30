@@ -5,6 +5,7 @@ import type {
   TiptapDoc,
   TiptapNode,
 } from './schemas';
+import { isAllowedNoteImageUrl } from './tiptapSanitizer';
 
 function textNode(text: string, marks?: TiptapNode['marks']): TiptapNode {
   return marks && marks.length > 0 ? { type: 'text', text, marks } : { type: 'text', text };
@@ -102,6 +103,21 @@ function blockToTiptapNodes(block: StudyNoteBlock): TiptapNode[] {
         },
       ];
     }
+
+    case 'image':
+      if (!isAllowedNoteImageUrl(block.src)) {
+        return [];
+      }
+      return [
+        {
+          type: 'image',
+          attrs: {
+            src: block.src,
+            alt: block.alt,
+            ...(block.caption ? { caption: block.caption } : {}),
+          },
+        },
+      ];
   }
 }
 
@@ -161,6 +177,9 @@ export function collectAllSourceRefs(note: StudyNote): NoteSourceRefEntry[] {
 }
 
 function collectNodePlainText(node: TiptapNode): string {
+  if (node.type === 'image') {
+    return '';
+  }
   if (typeof node.text === 'string') {
     return node.text;
   }

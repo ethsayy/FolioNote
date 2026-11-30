@@ -3,6 +3,7 @@ import {
   BorderStyle,
   Document,
   HeadingLevel,
+  ImageRun,
   Packer,
   Paragraph,
   ShadingType,
@@ -18,6 +19,7 @@ import type {
   TiptapDoc,
   TiptapNode,
 } from '../../shared/schemas';
+import { isAllowedNoteImageUrl } from '../../shared/tiptapSanitizer';
 
 export function sanitizeDocxFilename(title: string): string {
   const clean = title
@@ -160,7 +162,170 @@ function tiptapTableToDocxTable(tableNode: TiptapNode): Table {
   });
 }
 
-function tiptapDocToDocxChildren(doc: TiptapDoc): Array<Paragraph | Table> {
+const MAX_DOCX_IMAGE_BYTES = 4 * 1024 * 1024;
+
+function inspectRasterImage(
+  buffer: Buffer
+): { type: 'png' | 'jpg' | 'gif'; width: number; height: number } | null {
+  if (buffer.length < 16) return null;
+
+  // PNG signature + IHDR dimensions
+  if (
+    buffer.length >= 24 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    const width = buffer.readUInt32BE(16);
+    const height = buffer.readUInt32BE(20);
+    if (width > 0 && height > 0) {
+      return { type: 'png', width, height };
+    }
+  }
+
+  // GIF87a / GIF89a
+  if (
+    buffer.length >= 10 &&
+    buffer[0] === 0x47 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46
+  ) {
+    const width = buffer.readUInt16LE(6);
+    const height = buffer.readUInt16LE(8);
+    if (width > 0 && height > 0) {
+      return { type: 'gif', width, height };
+    }
+  }
+
+  // JPEG SOF0 / SOF1 / SOF2 markers
+  if (buffer[0] === 0xff && buffer[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buffer.length) {
+      if (buffer[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = buffer[offset + 1];
+      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2;
+        continue;
+      }
+      if (offset + 3 >= buffer.length) break;
+      const segLength = buffer.readUInt16BE(offset + 2);
+      if (segLength < 2) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 8 < buffer.length) {
+        const height = buffer.readUInt16BE(offset + 5);
+        const width = buffer.readUInt16BE(offset + 7);
+        if (width > 0 && height > 0) {
+          return { type: 'jpg', width, height };
+        }
+      }
+      offset += 2 + segLength;
+    }
+  }
+
+  return null;
+}
+
+function fitDimensions(width: number, height: number, maxW = 460, maxH = 340) {
+  const scale = Math.min(1, maxW / Math.max(1, width), maxH / Math.max(1, height));
+  return {
+    width: Math.max(40, Math.round(width * scale)),
+    height: Math.max(40, Math.round(height * scale)),
+  };
+}
+
+async function buildImageParagraphs(node: TiptapNode): Promise<Paragraph[]> {
+  const src = typeof node.attrs?.src === 'string' ? node.attrs.src : '';
+  const alt = typeof node.attrs?.alt === 'string' ? node.attrs.alt : 'Topic reference image';
+  const caption = typeof node.attrs?.caption === 'string' ? node.attrs.caption.trim() : '';
+
+  const fallbackParagraph = () =>
+    caption || alt
+      ? [
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            children: [
+              new TextRun({
+                text: `[Reference figure: ${caption || alt}]`,
+                italics: true,
+                color: '5C554E',
+                size: 18,
+              }),
+            ],
+            spacing: { before: 80, after: 140 },
+          }),
+        ]
+      : [];
+
+  if (!isAllowedNoteImageUrl(src)) {
+    return [];
+  }
+
+  try {
+    const res = await fetch(src, {
+      method: 'GET',
+      signal: AbortSignal.timeout(5_000),
+      headers: {
+        'User-Agent': 'FolioNote/1.0 (educational-study-notes)',
+      },
+    });
+    if (!res.ok) return fallbackParagraph();
+
+    const lenHeader = Number(res.headers.get('content-length') ?? 0);
+    if (lenHeader > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
+
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length === 0 || buf.length > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
+
+    const meta = inspectRasterImage(buf);
+    if (!meta) return fallbackParagraph();
+
+    const dims = fitDimensions(meta.width, meta.height);
+    const out: Paragraph[] = [
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        children: [
+          new ImageRun({
+            type: meta.type,
+            data: buf,
+            transformation: dims,
+          }),
+        ],
+        spacing: { before: 120, after: caption ? 60 : 160 },
+      }),
+    ];
+
+    if (caption) {
+      out.push(
+        new Paragraph({
+          alignment: AlignmentType.CENTER,
+          children: [
+            new TextRun({
+              text: caption,
+              italics: true,
+              color: '5C554E',
+              size: 18,
+            }),
+          ],
+          spacing: { after: 160 },
+        })
+      );
+    }
+
+    return out;
+  } catch {
+    return fallbackParagraph();
+  }
+}
+
+async function tiptapDocToDocxChildren(doc: TiptapDoc): Promise<Array<Paragraph | Table>> {
   const children: Array<Paragraph | Table> = [];
   const nodes = Array.isArray(doc.content) ? doc.content : [];
 
@@ -231,6 +396,10 @@ function tiptapDocToDocxChildren(doc: TiptapDoc): Array<Paragraph | Table> {
         );
         break;
 
+      case 'image':
+        children.push(...(await buildImageParagraphs(node)));
+        break;
+
       case 'table':
         children.push(tiptapTableToDocxTable(node));
         children.push(new Paragraph({ text: '', spacing: { after: 120 } }));
@@ -278,7 +447,7 @@ export async function generateDocxBufferFromNote(input: {
     );
   }
 
-  children.push(...tiptapDocToDocxChildren(input.editorJson));
+  children.push(...(await tiptapDocToDocxChildren(input.editorJson)));
 
   const refs = input.sourceRefs ?? [];
   if (refs.length > 0) {

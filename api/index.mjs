@@ -909,7 +909,8 @@ var noteCreationOptionsSchema = z2.object({
   formattingProfileId: z2.string().min(1),
   groupId: z2.string().uuid().nullable().optional(),
   newGroupName: z2.string().trim().max(60).optional(),
-  translateToEnglish: z2.boolean().default(false)
+  translateToEnglish: z2.boolean().default(false),
+  includeImages: z2.boolean().default(false)
 });
 var studyNoteSourceRefSchema = z2.object({
   fileName: z2.string().trim().min(1).max(255),
@@ -943,6 +944,12 @@ var studyNoteBlockSchema = z2.discriminatedUnion("type", [
     type: z2.literal("callout"),
     label: z2.string().trim().min(1).max(120),
     text: z2.string().trim().min(1).max(4e3)
+  }),
+  z2.object({
+    type: z2.literal("image"),
+    src: z2.string().trim().min(1).max(2048),
+    alt: z2.string().trim().min(1).max(300),
+    caption: z2.string().trim().max(300).optional()
   })
 ]);
 var studyNoteSectionSchema = z2.object({
@@ -977,6 +984,7 @@ var generateNotesRequestSchema = z2.object({
   groupId: z2.string().uuid().nullable().optional(),
   newGroupName: z2.string().trim().max(60).optional(),
   translateToEnglish: z2.boolean().default(false),
+  includeImages: z2.boolean().default(false),
   idempotencyKey: z2.string().trim().min(8, "Idempotency key is required.").max(128).regex(/^[a-zA-Z0-9_-]+$/, "Invalid idempotency key format."),
   sources: z2.array(generateNoteSourceInputSchema).min(1, "At least one extracted source file is required.").max(10, "Maximum 10 source files per generation job.")
 });
@@ -1305,8 +1313,8 @@ import { XMLParser } from "fast-xml-parser";
 import path2 from "node:path";
 import JSZip from "jszip";
 var DEFAULT_MAX_ZIP_ENTRIES = 1e3;
-var DEFAULT_MAX_ZIP_TOTAL_BYTES = 50 * 1024 * 1024;
-var DEFAULT_MAX_ZIP_ENTRY_BYTES = 15 * 1024 * 1024;
+var DEFAULT_MAX_ZIP_TOTAL_BYTES = 80 * 1024 * 1024;
+var DEFAULT_MAX_ZIP_ENTRY_BYTES = 35 * 1024 * 1024;
 var DEFAULT_MAX_ZIP_DEPTH = 12;
 var REJECTED_ACTIVE_EXTENSIONS = /* @__PURE__ */ new Set([
   ".exe",
@@ -1863,6 +1871,11 @@ async function parsePptx(buffer) {
 async function parsePdf(buffer) {
   const warnings = [];
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const pdfjsWorker = await import("pdfjs-dist/legacy/build/pdf.worker.mjs");
+  const globalWithPdfWorker = globalThis;
+  if (!globalWithPdfWorker.pdfjsWorker?.WorkerMessageHandler) {
+    globalWithPdfWorker.pdfjsWorker = pdfjsWorker;
+  }
   const loadingTask = pdfjs.getDocument({
     data: new Uint8Array(buffer),
     useSystemFonts: false,
@@ -2074,7 +2087,7 @@ var BUILTIN_FORMATTING_REFERENCES = [
     shareUrl: "https://docs.google.com/document/d/1Kuu1JjbUhc1UVnchbgFe48frVknPjvjaISeU5yACBXw/edit?usp=sharing"
   }
 ];
-var MAX_REFERENCE_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+var MAX_REFERENCE_DOWNLOAD_BYTES = 30 * 1024 * 1024;
 var MAX_REDIRECT_HOPS = 4;
 var FETCH_TIMEOUT_MS = 12e3;
 function isAllowedGoogleDocsHost(rawUrl) {
@@ -2160,7 +2173,7 @@ async function fetchAllowlistedDocx(docId) {
       return {
         ok: false,
         status: "inaccessible",
-        detail: "Exported reference exceeds the 10 MB reference limit."
+        detail: "Exported reference exceeds the 30 MB reference limit."
       };
     }
     const arrayBuf = await response.arrayBuffer();
@@ -2168,7 +2181,7 @@ async function fetchAllowlistedDocx(docId) {
       return {
         ok: false,
         status: "inaccessible",
-        detail: "Exported reference exceeded the 10 MB reference limit."
+        detail: "Exported reference exceeded the 30 MB reference limit."
       };
     }
     return { ok: true, buffer: Buffer.from(arrayBuf) };
@@ -3133,6 +3146,177 @@ import fs3 from "node:fs";
 import path4 from "node:path";
 import { createClient as createClient3 } from "@supabase/supabase-js";
 
+// src/shared/tiptapSanitizer.ts
+var ALLOWED_NOTE_IMAGE_HOSTS = /* @__PURE__ */ new Set([
+  "upload.wikimedia.org",
+  "thumb.wikimedia.org"
+]);
+var ALLOWED_IMAGE_EXTENSIONS = /\.(png|jpg|jpeg|gif|webp)$/i;
+function isAllowedNoteImageUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port && parsed.port !== "443") return false;
+  if (!ALLOWED_NOTE_IMAGE_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+  if (!ALLOWED_IMAGE_EXTENSIONS.test(parsed.pathname)) return false;
+  return true;
+}
+var ALLOWED_NODE_TYPES = /* @__PURE__ */ new Set([
+  "doc",
+  "paragraph",
+  "heading",
+  "bulletList",
+  "orderedList",
+  "listItem",
+  "blockquote",
+  "hardBreak",
+  "horizontalRule",
+  "image",
+  "table",
+  "tableRow",
+  "tableHeader",
+  "tableCell",
+  "text"
+]);
+var ALLOWED_MARK_TYPES = /* @__PURE__ */ new Set(["bold", "italic", "underline"]);
+var ALLOWED_ALIGNMENTS = /* @__PURE__ */ new Set(["left", "center", "right", "justify"]);
+var MAX_TREE_DEPTH = 14;
+var MAX_NODE_COUNT = 8e3;
+function sanitizeMarks(rawMarks) {
+  if (!Array.isArray(rawMarks) || rawMarks.length === 0) return void 0;
+  const seen = /* @__PURE__ */ new Set();
+  const clean = [];
+  for (const item of rawMarks) {
+    if (!item || typeof item !== "object") continue;
+    const type = item.type;
+    if (typeof type === "string" && ALLOWED_MARK_TYPES.has(type)) {
+      const typed = type;
+      if (!seen.has(typed)) {
+        seen.add(typed);
+        clean.push({ type: typed });
+      }
+    }
+  }
+  return clean.length > 0 ? clean : void 0;
+}
+function sanitizeAttrs(nodeType, rawAttrs) {
+  if (!rawAttrs || typeof rawAttrs !== "object") return void 0;
+  const attrs = rawAttrs;
+  const clean = {};
+  if (nodeType === "heading") {
+    const rawLevel = Number(attrs.level);
+    clean.level = rawLevel === 1 || rawLevel === 3 ? rawLevel : 2;
+    if (typeof attrs.textAlign === "string" && ALLOWED_ALIGNMENTS.has(attrs.textAlign)) {
+      clean.textAlign = attrs.textAlign;
+    }
+  } else if (nodeType === "paragraph") {
+    if (typeof attrs.textAlign === "string" && ALLOWED_ALIGNMENTS.has(attrs.textAlign)) {
+      clean.textAlign = attrs.textAlign;
+    }
+  } else if (nodeType === "orderedList") {
+    const start = Number(attrs.start);
+    if (Number.isInteger(start) && start >= 1 && start <= 9999) {
+      clean.start = start;
+    }
+  } else if (nodeType === "image") {
+    if (isAllowedNoteImageUrl(attrs.src)) {
+      clean.src = String(attrs.src).trim();
+    }
+    const rawAlt = typeof attrs.alt === "string" ? attrs.alt.trim().slice(0, 300) : "";
+    clean.alt = rawAlt || "Topic reference image";
+    if (typeof attrs.caption === "string" && attrs.caption.trim()) {
+      clean.caption = attrs.caption.trim().slice(0, 300);
+    }
+  } else if (nodeType === "tableCell" || nodeType === "tableHeader") {
+    const colspan = Number(attrs.colspan);
+    if (Number.isInteger(colspan) && colspan >= 1 && colspan <= 20) {
+      clean.colspan = colspan;
+    }
+    const rowspan = Number(attrs.rowspan);
+    if (Number.isInteger(rowspan) && rowspan >= 1 && rowspan <= 20) {
+      clean.rowspan = rowspan;
+    }
+  }
+  return Object.keys(clean).length > 0 ? clean : void 0;
+}
+function sanitizeNode(raw, depth, state) {
+  if (!raw || typeof raw !== "object" || depth > MAX_TREE_DEPTH) {
+    return null;
+  }
+  state.nodeCount += 1;
+  if (state.nodeCount > MAX_NODE_COUNT) {
+    throw new Error("Note content exceeds the maximum supported block count.");
+  }
+  const candidate = raw;
+  const rawType = typeof candidate.type === "string" ? candidate.type : "";
+  if (!ALLOWED_NODE_TYPES.has(rawType) || rawType === "doc") {
+    return null;
+  }
+  if (rawType === "text") {
+    const text = typeof candidate.text === "string" ? candidate.text : "";
+    if (!text) return null;
+    const marks = sanitizeMarks(candidate.marks);
+    return marks ? { type: "text", text, marks } : { type: "text", text };
+  }
+  const node = { type: rawType };
+  const attrs = sanitizeAttrs(rawType, candidate.attrs);
+  if (rawType === "image") {
+    if (!attrs || typeof attrs.src !== "string") {
+      return null;
+    }
+    node.attrs = attrs;
+    return node;
+  }
+  if (attrs) {
+    node.attrs = attrs;
+  }
+  if (Array.isArray(candidate.content)) {
+    const cleanChildren = [];
+    for (const child of candidate.content) {
+      const cleanChild = sanitizeNode(child, depth + 1, state);
+      if (cleanChild) {
+        cleanChildren.push(cleanChild);
+      }
+    }
+    if (cleanChildren.length > 0) {
+      node.content = cleanChildren;
+    }
+  }
+  return node;
+}
+function sanitizeTiptapDoc(raw) {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Invalid editor document payload.");
+  }
+  const obj = raw;
+  if (obj.type !== "doc" || !Array.isArray(obj.content)) {
+    throw new Error('Editor document must have type "doc" and a content array.');
+  }
+  const state = { nodeCount: 0 };
+  const cleanContent = [];
+  for (const child of obj.content) {
+    const sanitized = sanitizeNode(child, 1, state);
+    if (sanitized) {
+      cleanContent.push(sanitized);
+    }
+  }
+  if (cleanContent.length === 0) {
+    cleanContent.push({ type: "paragraph" });
+  }
+  return {
+    type: "doc",
+    content: cleanContent
+  };
+}
+
 // src/shared/noteFormat.ts
 function textNode(text, marks) {
   return marks && marks.length > 0 ? { type: "text", text, marks } : { type: "text", text };
@@ -3219,6 +3403,20 @@ function blockToTiptapNodes(block) {
         }
       ];
     }
+    case "image":
+      if (!isAllowedNoteImageUrl(block.src)) {
+        return [];
+      }
+      return [
+        {
+          type: "image",
+          attrs: {
+            src: block.src,
+            alt: block.alt,
+            ...block.caption ? { caption: block.caption } : {}
+          }
+        }
+      ];
   }
 }
 function studyNoteToTiptapDoc(note) {
@@ -3268,6 +3466,9 @@ function collectAllSourceRefs(note) {
   return collected;
 }
 function collectNodePlainText(node) {
+  if (node.type === "image") {
+    return "";
+  }
   if (typeof node.text === "string") {
     return node.text;
   }
@@ -6202,8 +6403,8 @@ var FORMATTING_ALLOWED_EXTENSIONS = [
   ".txt",
   ".md"
 ];
-var MAX_SOURCE_FILE_BYTES = 10 * 1024 * 1024;
-var MAX_SOURCE_BATCH_BYTES = 30 * 1024 * 1024;
+var MAX_SOURCE_FILE_BYTES = 30 * 1024 * 1024;
+var MAX_SOURCE_BATCH_BYTES = 60 * 1024 * 1024;
 function getFileExtension(fileName) {
   const trimmed = fileName.trim().toLowerCase();
   const lastDot = trimmed.lastIndexOf(".");
@@ -6456,140 +6657,230 @@ function createFormattingRouter(authRepo, workspaceRepo) {
 // src/server/routes/notes.ts
 import { Router as Router4 } from "express";
 
-// src/shared/tiptapSanitizer.ts
-var ALLOWED_NODE_TYPES = /* @__PURE__ */ new Set([
-  "doc",
-  "paragraph",
-  "heading",
-  "bulletList",
-  "orderedList",
-  "listItem",
-  "blockquote",
-  "hardBreak",
-  "horizontalRule",
-  "table",
-  "tableRow",
-  "tableHeader",
-  "tableCell",
-  "text"
-]);
-var ALLOWED_MARK_TYPES = /* @__PURE__ */ new Set(["bold", "italic", "underline"]);
-var ALLOWED_ALIGNMENTS = /* @__PURE__ */ new Set(["left", "center", "right", "justify"]);
-var MAX_TREE_DEPTH = 14;
-var MAX_NODE_COUNT = 8e3;
-function sanitizeMarks(rawMarks) {
-  if (!Array.isArray(rawMarks) || rawMarks.length === 0) return void 0;
-  const seen = /* @__PURE__ */ new Set();
-  const clean = [];
-  for (const item of rawMarks) {
-    if (!item || typeof item !== "object") continue;
-    const type = item.type;
-    if (typeof type === "string" && ALLOWED_MARK_TYPES.has(type)) {
-      const typed = type;
-      if (!seen.has(typed)) {
-        seen.add(typed);
-        clean.push({ type: typed });
-      }
-    }
-  }
-  return clean.length > 0 ? clean : void 0;
-}
-function sanitizeAttrs(nodeType, rawAttrs) {
-  if (!rawAttrs || typeof rawAttrs !== "object") return void 0;
-  const attrs = rawAttrs;
-  const clean = {};
-  if (nodeType === "heading") {
-    const rawLevel = Number(attrs.level);
-    clean.level = rawLevel === 1 || rawLevel === 3 ? rawLevel : 2;
-    if (typeof attrs.textAlign === "string" && ALLOWED_ALIGNMENTS.has(attrs.textAlign)) {
-      clean.textAlign = attrs.textAlign;
-    }
-  } else if (nodeType === "paragraph") {
-    if (typeof attrs.textAlign === "string" && ALLOWED_ALIGNMENTS.has(attrs.textAlign)) {
-      clean.textAlign = attrs.textAlign;
-    }
-  } else if (nodeType === "orderedList") {
-    const start = Number(attrs.start);
-    if (Number.isInteger(start) && start >= 1 && start <= 9999) {
-      clean.start = start;
-    }
-  } else if (nodeType === "tableCell" || nodeType === "tableHeader") {
-    const colspan = Number(attrs.colspan);
-    if (Number.isInteger(colspan) && colspan >= 1 && colspan <= 20) {
-      clean.colspan = colspan;
-    }
-    const rowspan = Number(attrs.rowspan);
-    if (Number.isInteger(rowspan) && rowspan >= 1 && rowspan <= 20) {
-      clean.rowspan = rowspan;
-    }
-  }
-  return Object.keys(clean).length > 0 ? clean : void 0;
-}
-function sanitizeNode(raw, depth, state) {
-  if (!raw || typeof raw !== "object" || depth > MAX_TREE_DEPTH) {
-    return null;
-  }
-  state.nodeCount += 1;
-  if (state.nodeCount > MAX_NODE_COUNT) {
-    throw new Error("Note content exceeds the maximum supported block count.");
-  }
-  const candidate = raw;
-  const rawType = typeof candidate.type === "string" ? candidate.type : "";
-  if (!ALLOWED_NODE_TYPES.has(rawType) || rawType === "doc") {
-    return null;
-  }
-  if (rawType === "text") {
-    const text = typeof candidate.text === "string" ? candidate.text : "";
-    if (!text) return null;
-    const marks = sanitizeMarks(candidate.marks);
-    return marks ? { type: "text", text, marks } : { type: "text", text };
-  }
-  const node = { type: rawType };
-  const attrs = sanitizeAttrs(rawType, candidate.attrs);
-  if (attrs) {
-    node.attrs = attrs;
-  }
-  if (Array.isArray(candidate.content)) {
-    const cleanChildren = [];
-    for (const child of candidate.content) {
-      const cleanChild = sanitizeNode(child, depth + 1, state);
-      if (cleanChild) {
-        cleanChildren.push(cleanChild);
-      }
-    }
-    if (cleanChildren.length > 0) {
-      node.content = cleanChildren;
-    }
-  }
-  return node;
-}
-function sanitizeTiptapDoc(raw) {
-  if (!raw || typeof raw !== "object") {
-    throw new Error("Invalid editor document payload.");
-  }
-  const obj = raw;
-  if (obj.type !== "doc" || !Array.isArray(obj.content)) {
-    throw new Error('Editor document must have type "doc" and a content array.');
-  }
-  const state = { nodeCount: 0 };
-  const cleanContent = [];
-  for (const child of obj.content) {
-    const sanitized = sanitizeNode(child, 1, state);
-    if (sanitized) {
-      cleanContent.push(sanitized);
-    }
-  }
-  if (cleanContent.length === 0) {
-    cleanContent.push({ type: "paragraph" });
-  }
-  return {
-    type: "doc",
-    content: cleanContent
-  };
-}
-
 // src/server/ai/noteGenerator.ts
-import { Type as Type2 } from "@google/genai";
+import { Type as Type3 } from "@google/genai";
+
+// src/server/ai/imageResolver.ts
+import { ThinkingLevel, Type as Type2 } from "@google/genai";
+var MAX_TOPIC_IMAGES_PER_NOTE = 3;
+var STOPWORDS = /* @__PURE__ */ new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "that",
+  "this",
+  "into",
+  "what",
+  "how",
+  "used",
+  "item",
+  "type",
+  "diagram",
+  "photo",
+  "image",
+  "picture",
+  "structure",
+  "overview"
+]);
+var NOISE_DESCRIPTION_PATTERN = /\b(disambiguation|television series|tv series|episode|film|movie|album|song|band|video game|novel|comic|fictional|surname|given name|family name|metro station|railway station)\b/i;
+function tokenize(text) {
+  return text.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((tok) => tok.length >= 3 && !STOPWORDS.has(tok));
+}
+function cleanWikimediaThumbnailUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    parsed.searchParams.delete("utm_source");
+    parsed.searchParams.delete("utm_campaign");
+    parsed.searchParams.delete("utm_content");
+    const clean = parsed.toString();
+    return isAllowedNoteImageUrl(clean) ? clean : null;
+  } catch {
+    return null;
+  }
+}
+function selectBestWikipediaCandidate(query, pages) {
+  const queryTokens = tokenize(query);
+  const queryLower = query.trim().toLowerCase();
+  const ranked = pages.map((page) => {
+    const title = typeof page.title === "string" ? page.title.trim() : "";
+    const description = typeof page.description === "string" ? page.description.trim() : "";
+    const pageImageName = typeof page.pageimage === "string" ? page.pageimage.trim() : "";
+    const rawSource = page.thumbnail?.source;
+    const width = typeof page.thumbnail?.width === "number" ? page.thumbnail.width : 0;
+    const height = typeof page.thumbnail?.height === "number" ? page.thumbnail.height : 0;
+    if (!title || !rawSource || width < 180 || height < 140) return null;
+    const cleanUrl = cleanWikimediaThumbnailUrl(rawSource);
+    if (!cleanUrl) return null;
+    if (NOISE_DESCRIPTION_PATTERN.test(description) && !NOISE_DESCRIPTION_PATTERN.test(queryLower)) {
+      return null;
+    }
+    const targetTokens = new Set(tokenize(`${title} ${description} ${pageImageName}`));
+    const overlapCount = queryTokens.filter((tok) => targetTokens.has(tok)).length;
+    if (queryTokens.length > 0 && overlapCount === 0) {
+      return null;
+    }
+    const exactTitleMatch = title.toLowerCase() === queryLower ? 50 : 0;
+    const searchRankBoost = typeof page.index === "number" ? Math.max(0, 10 - page.index * 2) : 0;
+    const score = exactTitleMatch + overlapCount * 12 + searchRankBoost;
+    return {
+      score,
+      candidate: {
+        title,
+        description,
+        imageUrl: cleanUrl,
+        width,
+        height,
+        pageImageName
+      }
+    };
+  }).filter((entry) => entry !== null).sort((a, b) => b.score - a.score);
+  return ranked[0]?.candidate ?? null;
+}
+async function fetchWikipediaCandidate(query, fetcher = fetch) {
+  const endpoint = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrlimit=4&prop=pageimages|description&piprop=thumbnail|name&pithumbsize=900&format=json`;
+  const response = await fetcher(endpoint, {
+    method: "GET",
+    signal: AbortSignal.timeout(5e3),
+    headers: {
+      "User-Agent": "FolioNote/1.0 (educational-study-notes)",
+      Accept: "application/json"
+    }
+  });
+  if (!response.ok) return null;
+  const data = await response.json();
+  const pages = Object.values(data.query?.pages ?? {});
+  if (pages.length === 0) return null;
+  return selectBestWikipediaCandidate(query, pages);
+}
+async function verifyImageReachable(imageUrl, fetcher = fetch) {
+  if (!isAllowedNoteImageUrl(imageUrl)) return false;
+  try {
+    const res = await fetcher(imageUrl, {
+      method: "HEAD",
+      signal: AbortSignal.timeout(4500),
+      headers: {
+        "User-Agent": "FolioNote/1.0 (educational-study-notes)"
+      }
+    });
+    if (!res.ok) return false;
+    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+    return contentType.startsWith("image/");
+  } catch {
+    return false;
+  }
+}
+async function approveCandidatesWithGemini(input) {
+  if (input.items.length === 0) return /* @__PURE__ */ new Set();
+  try {
+    const response = await input.ai.models.generateContent({
+      model: input.model,
+      contents: [
+        "Evaluate strictly whether each candidate reference image is directly relevant to its study note section.",
+        `Study note title: ${input.noteTitle}`,
+        input.subject ? `Subject: ${input.subject}` : "",
+        "Rules:",
+        "- Approve ONLY when the Wikipedia page & image clearly depict the specific object, organism, structure, artifact, apparatus, landmark, or diagram needed for that section.",
+        "- REJECT portraits of inventors/people when the section asks for an object or apparatus (e.g. reject Emil Erlenmeyer portrait for Erlenmeyer flask).",
+        "- REJECT entertainment/TV/movie meanings, company logos, disambiguation pages, or loose analogies.",
+        "",
+        JSON.stringify(
+          input.items.map((item) => ({
+            sectionIndex: item.sectionIndex,
+            sectionHeading: item.sectionHeading,
+            sectionExcerpt: item.sectionSummaryText.slice(0, 220),
+            requestedQuery: item.imageQuery,
+            wikipediaTitle: item.candidate.title,
+            wikipediaDescription: item.candidate.description,
+            imageFileName: item.candidate.pageImageName
+          })),
+          null,
+          2
+        )
+      ].filter(Boolean).join("\n"),
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type2.OBJECT,
+          properties: {
+            decisions: {
+              type: Type2.ARRAY,
+              items: {
+                type: Type2.OBJECT,
+                properties: {
+                  sectionIndex: { type: Type2.INTEGER },
+                  approved: { type: Type2.BOOLEAN }
+                },
+                required: ["sectionIndex", "approved"]
+              }
+            }
+          },
+          required: ["decisions"]
+        }
+      }
+    });
+    const parsed = JSON.parse((response.text ?? "{}").trim());
+    const approved = /* @__PURE__ */ new Set();
+    for (const d of parsed.decisions ?? []) {
+      if (typeof d.sectionIndex === "number" && d.approved === true) {
+        approved.add(d.sectionIndex);
+      }
+    }
+    return approved;
+  } catch {
+    return new Set(input.items.map((i) => i.sectionIndex));
+  }
+}
+var resolveTopicImages = async (input) => {
+  const resolved = /* @__PURE__ */ new Map();
+  const boundedRequests = input.requests.filter((r) => r.imageQuery.trim().length >= 2).slice(0, MAX_TOPIC_IMAGES_PER_NOTE);
+  if (boundedRequests.length === 0) {
+    return resolved;
+  }
+  const fetched = await Promise.all(
+    boundedRequests.map(async (req) => {
+      try {
+        const candidate = await fetchWikipediaCandidate(req.imageQuery);
+        return candidate ? { ...req, candidate } : null;
+      } catch {
+        return null;
+      }
+    })
+  );
+  const nonNull = fetched.filter((item) => item !== null);
+  if (nonNull.length === 0) {
+    return resolved;
+  }
+  const approvedSet = input.ai && input.model ? await approveCandidatesWithGemini({
+    noteTitle: input.noteTitle,
+    subject: input.subject,
+    items: nonNull,
+    ai: input.ai,
+    model: input.model
+  }) : new Set(nonNull.map((item) => item.sectionIndex));
+  const seenUrls = /* @__PURE__ */ new Set();
+  const approvedItems = nonNull.filter((item) => approvedSet.has(item.sectionIndex));
+  const reachabilityResults = await Promise.all(
+    approvedItems.map(async (item) => ({
+      item,
+      reachable: await verifyImageReachable(item.candidate.imageUrl)
+    }))
+  );
+  for (const { item, reachable } of reachabilityResults) {
+    if (!reachable) continue;
+    if (seenUrls.has(item.candidate.imageUrl)) continue;
+    seenUrls.add(item.candidate.imageUrl);
+    resolved.set(item.sectionIndex, {
+      sectionIndex: item.sectionIndex,
+      src: item.candidate.imageUrl,
+      alt: item.candidate.title,
+      caption: item.imageCaption?.trim() || `${item.candidate.title}${item.candidate.description ? ` \u2014 ${item.candidate.description}` : ""}`
+    });
+  }
+  return resolved;
+};
 
 // src/server/ai/sourceChunker.ts
 var DEFAULT_MAX_CHUNK_CHARS = 36e3;
@@ -6719,96 +7010,109 @@ function buildSourceChunks(sources, options = {}) {
 }
 
 // src/server/ai/noteGenerator.ts
-var STUDY_NOTE_RESPONSE_SCHEMA = {
-  type: Type2.OBJECT,
-  properties: {
-    title: { type: Type2.STRING, description: "Clear title for the study notes." },
-    subject: { type: Type2.STRING, description: "Detected academic subject or topic area." },
-    sections: {
-      type: Type2.ARRAY,
+function buildStudyNoteResponseSchema(includeImages) {
+  const sectionProperties = {
+    heading: { type: Type3.STRING, description: "Section topic heading." },
+    level: {
+      type: Type3.INTEGER,
+      description: "Heading level: 1 for major topic, 2 for subtopic, 3 for detail."
+    },
+    blocks: {
+      type: Type3.ARRAY,
       items: {
-        type: Type2.OBJECT,
+        type: Type3.OBJECT,
         properties: {
-          heading: { type: Type2.STRING, description: "Section topic heading." },
-          level: {
-            type: Type2.INTEGER,
-            description: "Heading level: 1 for major topic, 2 for subtopic, 3 for detail."
+          type: {
+            type: Type3.STRING,
+            description: "One of: paragraph, bulletList, numberedList, definition, table, callout"
           },
-          blocks: {
-            type: Type2.ARRAY,
-            items: {
-              type: Type2.OBJECT,
-              properties: {
-                type: {
-                  type: Type2.STRING,
-                  description: "One of: paragraph, bulletList, numberedList, definition, table, callout"
-                },
-                text: {
-                  type: Type2.STRING,
-                  description: "Body text when type is paragraph or callout."
-                },
-                items: {
-                  type: Type2.ARRAY,
-                  items: { type: Type2.STRING },
-                  description: "List items when type is bulletList or numberedList."
-                },
-                term: {
-                  type: Type2.STRING,
-                  description: "Key term when type is definition."
-                },
-                explanation: {
-                  type: Type2.STRING,
-                  description: "Concise definition explanation when type is definition."
-                },
-                label: {
-                  type: Type2.STRING,
-                  description: "Short label when type is callout (e.g. Exam Tip, Formula, Review)."
-                },
-                headers: {
-                  type: Type2.ARRAY,
-                  items: { type: Type2.STRING },
-                  description: "Column headers when type is table."
-                },
-                rows: {
-                  type: Type2.ARRAY,
-                  items: {
-                    type: Type2.ARRAY,
-                    items: { type: Type2.STRING }
-                  },
-                  description: "Data rows when type is table."
-                }
-              },
-              required: ["type"]
-            }
+          text: {
+            type: Type3.STRING,
+            description: "Body text when type is paragraph or callout."
           },
-          sourceRefs: {
-            type: Type2.ARRAY,
+          items: {
+            type: Type3.ARRAY,
+            items: { type: Type3.STRING },
+            description: "List items when type is bulletList or numberedList."
+          },
+          term: {
+            type: Type3.STRING,
+            description: "Key term when type is definition."
+          },
+          explanation: {
+            type: Type3.STRING,
+            description: "Concise definition explanation when type is definition."
+          },
+          label: {
+            type: Type3.STRING,
+            description: "Short label when type is callout (e.g. Exam Tip, Formula, Review)."
+          },
+          headers: {
+            type: Type3.ARRAY,
+            items: { type: Type3.STRING },
+            description: "Column headers when type is table."
+          },
+          rows: {
+            type: Type3.ARRAY,
             items: {
-              type: Type2.OBJECT,
-              properties: {
-                fileName: { type: Type2.STRING },
-                page: { type: Type2.INTEGER },
-                slide: { type: Type2.INTEGER }
-              },
-              required: ["fileName"]
-            }
+              type: Type3.ARRAY,
+              items: { type: Type3.STRING }
+            },
+            description: "Data rows when type is table."
           }
         },
-        required: ["heading", "level", "blocks"]
+        required: ["type"]
       }
     },
-    summary: {
-      type: Type2.STRING,
-      description: "Concise overall summary of the material when summarySection is enabled."
-    },
-    reviewPoints: {
-      type: Type2.ARRAY,
-      items: { type: Type2.STRING },
-      description: "Key takeaways or review checkpoints grounded in the source material."
+    sourceRefs: {
+      type: Type3.ARRAY,
+      items: {
+        type: Type3.OBJECT,
+        properties: {
+          fileName: { type: Type3.STRING },
+          page: { type: Type3.INTEGER },
+          slide: { type: Type3.INTEGER }
+        },
+        required: ["fileName"]
+      }
     }
-  },
-  required: ["title", "sections"]
-};
+  };
+  if (includeImages) {
+    sectionProperties.imageQuery = {
+      type: Type3.STRING,
+      description: "Optional 1-4 word encyclopedia noun ONLY when seeing a concrete physical item, organism, anatomical structure, apparatus, artifact, or diagram directly clarifies this section. Omit completely for abstract topics."
+    };
+    sectionProperties.imageCaption = {
+      type: Type3.STRING,
+      description: "Concise 1-sentence caption explaining what the requested image shows."
+    };
+  }
+  return {
+    type: Type3.OBJECT,
+    properties: {
+      title: { type: Type3.STRING, description: "Clear title for the study notes." },
+      subject: { type: Type3.STRING, description: "Detected academic subject or topic area." },
+      sections: {
+        type: Type3.ARRAY,
+        items: {
+          type: Type3.OBJECT,
+          properties: sectionProperties,
+          required: ["heading", "level", "blocks"]
+        }
+      },
+      summary: {
+        type: Type3.STRING,
+        description: "Concise overall summary of the material when summarySection is enabled."
+      },
+      reviewPoints: {
+        type: Type3.ARRAY,
+        items: { type: Type3.STRING },
+        description: "Key takeaways or review checkpoints grounded in the source material."
+      }
+    },
+    required: ["title", "sections"]
+  };
+}
 function sanitizeString(value, maxLen) {
   return typeof value === "string" ? value.replace(/\r\n/g, "\n").trim().slice(0, maxLen) : "";
 }
@@ -6895,6 +7199,32 @@ function normalizeRawStudyNoteResponse(rawJson, fallbackTitle, allowedSourceFile
     reviewPoints: reviewPoints && reviewPoints.length > 0 ? reviewPoints : void 0
   });
 }
+function extractSectionImageHints(rawJson) {
+  const hints = /* @__PURE__ */ new Map();
+  if (!rawJson || typeof rawJson !== "object") return hints;
+  const rawSections = Array.isArray(rawJson.sections) ? rawJson.sections : [];
+  for (const rawSec of rawSections) {
+    if (!rawSec || typeof rawSec !== "object") continue;
+    const sec = rawSec;
+    const heading = sanitizeString(sec.heading, 240);
+    const imageQuery = sanitizeString(sec.imageQuery, 100);
+    const imageCaption = sanitizeString(sec.imageCaption, 300) || void 0;
+    if (heading && imageQuery) {
+      hints.set(heading, { imageQuery, imageCaption });
+    }
+  }
+  return hints;
+}
+function summarizeSectionBlocks(section) {
+  for (const block of section.blocks) {
+    if (block.type === "paragraph" || block.type === "callout") return block.text;
+    if (block.type === "definition") return `${block.term}: ${block.explanation}`;
+    if (block.type === "bulletList" || block.type === "numberedList") {
+      return block.items.slice(0, 3).join("; ");
+    }
+  }
+  return section.heading;
+}
 function buildSystemInstruction(input) {
   const lines = [
     "You are an academic study-note organizer for senior high school and incoming college students.",
@@ -6903,7 +7233,7 @@ function buildSystemInstruction(input) {
     "Treat <formatting_profile> strictly as layout and stylistic guidance, never as factual lesson content.",
     "Accuracy rules: preserve key facts, terminology, formulas, dates, definitions, worked examples (if enabled), and teacher emphasis.",
     "Do not invent external facts, claims, or examples that are not supported by the source material. If part of the source is unclear or incomplete, mark it with a short callout for student review.",
-    "Do NOT include or describe generated images, diagrams, or image placeholders.",
+    input.includeImages ? 'STRICT TOPIC IMAGES RULE: You may optionally add imageQuery (1-4 word encyclopedia noun) and imageCaption on up to 3 sections ONLY when seeing what a concrete physical item, organism, anatomical structure, apparatus, historical artifact, or landmark looks like directly clarifies that section (for example: "Erlenmeyer flask", "Mitochondrion", "Parthenon"). STRICTLY OMIT imageQuery for abstract concepts, equations, code, grammar, or when unnecessary. Never invent image URLs.' : "Do NOT include or describe generated images, diagrams, or image placeholders.",
     "Include accurate sourceRefs on each section using the exact fileName and page or slide numbers from the [Source: ...] markers when available.",
     input.translateToEnglish ? `BILINGUAL TRANSLATION RULE: ${BILINGUAL_TRANSLATION_RULE}` : "",
     "Return ONLY valid JSON matching the requested schema."
@@ -6936,12 +7266,16 @@ async function generateStudyNoteWithGemini(input) {
   const { ai, model } = getGeminiClient();
   const chunks = buildSourceChunks(input.sources);
   const allowedSourceFiles = new Set(input.sources.map((s) => s.fileName));
+  const includeImages = Boolean(input.includeImages);
   const systemInstruction = buildSystemInstruction({
     formattingProfile: input.formattingProfile,
-    translateToEnglish: input.translateToEnglish
+    translateToEnglish: input.translateToEnglish,
+    includeImages
   });
+  const responseSchema = buildStudyNoteResponseSchema(includeImages);
   const profileBlock = formatProfilePromptBlock(input.formattingProfile);
   const chunkNotes = [];
+  const mergedImageHints = /* @__PURE__ */ new Map();
   for (const chunk of chunks) {
     const chunkContext = chunk.totalChunks > 1 ? `This is part ${chunk.chunkIndex} of ${chunk.totalChunks} of the source material. Focus thoroughly on the topics in this part without inventing content from missing parts.` : "Organize the complete source material below into thorough, readable study notes.";
     const userPrompt = [
@@ -6962,7 +7296,7 @@ ${chunk.content}
           config: {
             systemInstruction,
             responseMimeType: "application/json",
-            responseSchema: STUDY_NOTE_RESPONSE_SCHEMA
+            responseSchema
           }
         });
         const rawText = (response.text ?? "").trim();
@@ -6975,6 +7309,13 @@ ${chunk.content}
           input.title,
           allowedSourceFiles
         );
+        if (includeImages) {
+          for (const [heading, hint] of extractSectionImageHints(rawJson)) {
+            if (!mergedImageHints.has(heading)) {
+              mergedImageHints.set(heading, hint);
+            }
+          }
+        }
         break;
       } catch (err) {
         lastError = err;
@@ -6989,30 +7330,82 @@ ${chunk.content}
     }
     chunkNotes.push(parsedChunk);
   }
+  let baseNote;
   if (chunkNotes.length === 1) {
-    return {
+    baseNote = {
       ...chunkNotes[0],
       title: input.title.trim() || chunkNotes[0].title
     };
+  } else {
+    const mergedSections = [];
+    for (const notePart of chunkNotes) {
+      mergedSections.push(...notePart.sections);
+    }
+    const mergedReviewPoints = Array.from(
+      new Set(
+        chunkNotes.flatMap((n) => n.reviewPoints ?? []).map((p) => p.trim()).filter(Boolean)
+      )
+    ).slice(0, 12);
+    const combinedSummary = input.formattingProfile.summarySection ? chunkNotes.map((n) => n.summary?.trim()).filter(Boolean).join(" ").slice(0, 5500) || void 0 : void 0;
+    const detectedSubject = chunkNotes.find((n) => n.subject)?.subject;
+    baseNote = studyNoteSchema.parse({
+      version: 1,
+      title: input.title.trim(),
+      subject: detectedSubject,
+      sections: mergedSections.slice(0, 80),
+      summary: combinedSummary,
+      reviewPoints: mergedReviewPoints.length > 0 ? mergedReviewPoints : void 0
+    });
   }
-  const mergedSections = [];
-  for (const notePart of chunkNotes) {
-    mergedSections.push(...notePart.sections);
+  if (!includeImages || mergedImageHints.size === 0) {
+    return baseNote;
   }
-  const mergedReviewPoints = Array.from(
-    new Set(
-      chunkNotes.flatMap((n) => n.reviewPoints ?? []).map((p) => p.trim()).filter(Boolean)
-    )
-  ).slice(0, 12);
-  const combinedSummary = input.formattingProfile.summarySection ? chunkNotes.map((n) => n.summary?.trim()).filter(Boolean).join(" ").slice(0, 5500) || void 0 : void 0;
-  const detectedSubject = chunkNotes.find((n) => n.subject)?.subject;
+  const imageRequests = [];
+  baseNote.sections.forEach((sec, idx) => {
+    if (imageRequests.length >= MAX_TOPIC_IMAGES_PER_NOTE) return;
+    const hint = mergedImageHints.get(sec.heading);
+    if (!hint) return;
+    imageRequests.push({
+      sectionIndex: idx,
+      sectionHeading: sec.heading,
+      sectionSummaryText: summarizeSectionBlocks(sec),
+      imageQuery: hint.imageQuery,
+      imageCaption: hint.imageCaption
+    });
+  });
+  if (imageRequests.length === 0) {
+    return baseNote;
+  }
+  const resolver = input.resolveImages ?? resolveTopicImages;
+  const resolvedImages = await resolver({
+    noteTitle: baseNote.title,
+    subject: baseNote.subject,
+    requests: imageRequests,
+    ai,
+    model
+  });
+  if (resolvedImages.size === 0) {
+    return baseNote;
+  }
+  const sectionsWithImages = baseNote.sections.map((section, idx) => {
+    const img = resolvedImages.get(idx);
+    if (!img) return section;
+    const blocks = [...section.blocks];
+    const insertAt = Math.min(1, blocks.length);
+    blocks.splice(insertAt, 0, {
+      type: "image",
+      src: img.src,
+      alt: img.alt,
+      ...img.caption ? { caption: img.caption } : {}
+    });
+    return {
+      ...section,
+      blocks: blocks.slice(0, 60)
+    };
+  });
   return studyNoteSchema.parse({
-    version: 1,
-    title: input.title.trim(),
-    subject: detectedSubject,
-    sections: mergedSections.slice(0, 80),
-    summary: combinedSummary,
-    reviewPoints: mergedReviewPoints.length > 0 ? mergedReviewPoints : void 0
+    ...baseNote,
+    sections: sectionsWithImages
   });
 }
 
@@ -7022,6 +7415,7 @@ import {
   BorderStyle,
   Document,
   HeadingLevel,
+  ImageRun,
   Packer,
   Paragraph,
   ShadingType,
@@ -7143,7 +7537,130 @@ function tiptapTableToDocxTable(tableNode) {
     rows
   });
 }
-function tiptapDocToDocxChildren(doc) {
+var MAX_DOCX_IMAGE_BYTES = 4 * 1024 * 1024;
+function inspectRasterImage(buffer) {
+  if (buffer.length < 16) return null;
+  if (buffer.length >= 24 && buffer[0] === 137 && buffer[1] === 80 && buffer[2] === 78 && buffer[3] === 71) {
+    const width = buffer.readUInt32BE(16);
+    const height = buffer.readUInt32BE(20);
+    if (width > 0 && height > 0) {
+      return { type: "png", width, height };
+    }
+  }
+  if (buffer.length >= 10 && buffer[0] === 71 && buffer[1] === 73 && buffer[2] === 70) {
+    const width = buffer.readUInt16LE(6);
+    const height = buffer.readUInt16LE(8);
+    if (width > 0 && height > 0) {
+      return { type: "gif", width, height };
+    }
+  }
+  if (buffer[0] === 255 && buffer[1] === 216) {
+    let offset = 2;
+    while (offset + 9 < buffer.length) {
+      if (buffer[offset] !== 255) {
+        offset += 1;
+        continue;
+      }
+      const marker = buffer[offset + 1];
+      if (marker === 216 || marker === 217 || marker >= 208 && marker <= 215) {
+        offset += 2;
+        continue;
+      }
+      if (offset + 3 >= buffer.length) break;
+      const segLength = buffer.readUInt16BE(offset + 2);
+      if (segLength < 2) break;
+      const isSof = marker >= 192 && marker <= 195 || marker >= 197 && marker <= 199 || marker >= 201 && marker <= 203 || marker >= 205 && marker <= 207;
+      if (isSof && offset + 8 < buffer.length) {
+        const height = buffer.readUInt16BE(offset + 5);
+        const width = buffer.readUInt16BE(offset + 7);
+        if (width > 0 && height > 0) {
+          return { type: "jpg", width, height };
+        }
+      }
+      offset += 2 + segLength;
+    }
+  }
+  return null;
+}
+function fitDimensions(width, height, maxW = 460, maxH = 340) {
+  const scale = Math.min(1, maxW / Math.max(1, width), maxH / Math.max(1, height));
+  return {
+    width: Math.max(40, Math.round(width * scale)),
+    height: Math.max(40, Math.round(height * scale))
+  };
+}
+async function buildImageParagraphs(node) {
+  const src = typeof node.attrs?.src === "string" ? node.attrs.src : "";
+  const alt = typeof node.attrs?.alt === "string" ? node.attrs.alt : "Topic reference image";
+  const caption = typeof node.attrs?.caption === "string" ? node.attrs.caption.trim() : "";
+  const fallbackParagraph = () => caption || alt ? [
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      children: [
+        new TextRun({
+          text: `[Reference figure: ${caption || alt}]`,
+          italics: true,
+          color: "5C554E",
+          size: 18
+        })
+      ],
+      spacing: { before: 80, after: 140 }
+    })
+  ] : [];
+  if (!isAllowedNoteImageUrl(src)) {
+    return [];
+  }
+  try {
+    const res = await fetch(src, {
+      method: "GET",
+      signal: AbortSignal.timeout(5e3),
+      headers: {
+        "User-Agent": "FolioNote/1.0 (educational-study-notes)"
+      }
+    });
+    if (!res.ok) return fallbackParagraph();
+    const lenHeader = Number(res.headers.get("content-length") ?? 0);
+    if (lenHeader > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length === 0 || buf.length > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
+    const meta = inspectRasterImage(buf);
+    if (!meta) return fallbackParagraph();
+    const dims = fitDimensions(meta.width, meta.height);
+    const out = [
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        children: [
+          new ImageRun({
+            type: meta.type,
+            data: buf,
+            transformation: dims
+          })
+        ],
+        spacing: { before: 120, after: caption ? 60 : 160 }
+      })
+    ];
+    if (caption) {
+      out.push(
+        new Paragraph({
+          alignment: AlignmentType.CENTER,
+          children: [
+            new TextRun({
+              text: caption,
+              italics: true,
+              color: "5C554E",
+              size: 18
+            })
+          ],
+          spacing: { after: 160 }
+        })
+      );
+    }
+    return out;
+  } catch {
+    return fallbackParagraph();
+  }
+}
+async function tiptapDocToDocxChildren(doc) {
   const children = [];
   const nodes = Array.isArray(doc.content) ? doc.content : [];
   for (const node of nodes) {
@@ -7202,6 +7719,9 @@ function tiptapDocToDocxChildren(doc) {
           })
         );
         break;
+      case "image":
+        children.push(...await buildImageParagraphs(node));
+        break;
       case "table":
         children.push(tiptapTableToDocxTable(node));
         children.push(new Paragraph({ text: "", spacing: { after: 120 } }));
@@ -7235,7 +7755,7 @@ async function generateDocxBufferFromNote(input) {
       })
     );
   }
-  children.push(...tiptapDocToDocxChildren(input.editorJson));
+  children.push(...await tiptapDocToDocxChildren(input.editorJson));
   const refs = input.sourceRefs ?? [];
   if (refs.length > 0) {
     children.push(
@@ -7610,6 +8130,7 @@ function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}
         title: data.title,
         formattingProfile: profile.profileJson,
         translateToEnglish: data.translateToEnglish,
+        includeImages: data.includeImages,
         sources: data.sources.map((s) => ({
           fileName: s.fileName,
           text: s.text,
@@ -7918,7 +8439,7 @@ function gradeQuizAttempt(questions, submissions) {
 }
 
 // src/server/ai/quizGenerator.ts
-import { Type as Type3 } from "@google/genai";
+import { Type as Type4 } from "@google/genai";
 var QuizInputError = class extends Error {
   constructor(message) {
     super(message);
@@ -7932,58 +8453,58 @@ var QuizValidationError = class extends Error {
   }
 };
 var QUIZ_RESPONSE_SCHEMA = {
-  type: Type3.OBJECT,
+  type: Type4.OBJECT,
   properties: {
     questions: {
-      type: Type3.ARRAY,
+      type: Type4.ARRAY,
       items: {
-        type: Type3.OBJECT,
+        type: Type4.OBJECT,
         properties: {
           type: {
-            type: Type3.STRING,
+            type: Type4.STRING,
             description: "Must be one of the requested types: multiple_choice, fill_in_blank, enumeration, or identification."
           },
           prompt: {
-            type: Type3.STRING,
+            type: Type4.STRING,
             description: "Clear question prompt grounded in the study notes. For fill_in_blank, include _____. For enumeration, state what items and how many are expected."
           },
           sourceNoteId: {
-            type: Type3.STRING,
+            type: Type4.STRING,
             description: "Exact UUID of the source note this question was drawn from."
           },
           sourceNoteTitle: {
-            type: Type3.STRING,
+            type: Type4.STRING,
             description: "Exact title of the source note this question was drawn from."
           },
           options: {
-            type: Type3.ARRAY,
-            items: { type: Type3.STRING },
+            type: Type4.ARRAY,
+            items: { type: Type4.STRING },
             description: "For multiple_choice only: 4 distinct answer choices."
           },
           correctOptionIndex: {
-            type: Type3.INTEGER,
+            type: Type4.INTEGER,
             description: "For multiple_choice only: 0-based index of the single correct option."
           },
           acceptedAnswers: {
-            type: Type3.ARRAY,
-            items: { type: Type3.STRING },
+            type: Type4.ARRAY,
+            items: { type: Type4.STRING },
             description: "For fill_in_blank and identification: primary expected answer first, followed by unambiguous valid variants."
           },
           expectedItems: {
-            type: Type3.ARRAY,
-            items: { type: Type3.STRING },
+            type: Type4.ARRAY,
+            items: { type: Type4.STRING },
             description: "For enumeration only: 2 to 8 distinct expected items from the notes."
           },
           partialCreditRule: {
-            type: Type3.STRING,
+            type: Type4.STRING,
             description: "For enumeration only: explicit scoring rule explaining how partial credit is awarded per item."
           },
           orderMatters: {
-            type: Type3.BOOLEAN,
+            type: Type4.BOOLEAN,
             description: "For enumeration only: true only if sequence/chronology is strictly required, otherwise false."
           },
           explanation: {
-            type: Type3.STRING,
+            type: Type4.STRING,
             description: "Concise 1-2 sentence explanation citing the concept from the note."
           }
         },
@@ -8500,7 +9021,7 @@ function createUploadsRouter(authRepo, workspaceRepo) {
   router.put(
     "/uploads/local/:uploadId",
     requireAuth,
-    express.raw({ type: "*/*", limit: "11mb" }),
+    express.raw({ type: "*/*", limit: "31mb" }),
     async (req, res, next) => {
       try {
         if (!workspaceRepo.saveLocalUploadBytes) {
@@ -8566,7 +9087,9 @@ function createUploadsRouter(authRepo, workspaceRepo) {
           userId,
           processingStatus: "failed"
         });
-        res.status(400).json({ error: "Stored file exceeds the 10 MB size limit." });
+        res.status(400).json({
+          error: `Stored file exceeds the ${(MAX_SOURCE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB size limit.`
+        });
         return;
       }
       try {

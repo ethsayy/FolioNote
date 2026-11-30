@@ -9,4 +9,4 @@ coverage/
 .local-dev-data/
 .playwright-cli/
 .aistudio/
-public/exports/
+

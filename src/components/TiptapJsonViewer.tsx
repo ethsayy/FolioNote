@@ -1,5 +1,48 @@
-import { Fragment } from 'react';
+import { Fragment, useState } from 'react';
 import type { TiptapDoc, TiptapNode } from '../shared/schemas';
+import { isAllowedNoteImageUrl } from '../shared/tiptapSanitizer';
+
+function SafeNoteImage({
+  src,
+  alt,
+  caption,
+}: {
+  src: string;
+  alt: string;
+  caption?: string;
+}) {
+  const [failed, setFailed] = useState(false);
+
+  if (!isAllowedNoteImageUrl(src)) {
+    return null;
+  }
+
+  if (failed) {
+    return caption ? (
+      <p className="mt-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-4 py-2.5 text-xs italic text-[var(--text-secondary)]">
+        Reference figure: {caption}
+      </p>
+    ) : null;
+  }
+
+  return (
+    <figure className="mt-4 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+      <img
+        src={src}
+        alt={alt}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className="mx-auto max-h-80 w-auto max-w-full rounded-lg object-contain"
+      />
+      {caption ? (
+        <figcaption className="mt-2 text-center text-xs leading-relaxed text-[var(--text-secondary)]">
+          {caption}
+        </figcaption>
+      ) : null}
+    </figure>
+  );
+}
 
 function renderInlineNodes(nodes: TiptapNode[] | undefined, keyPrefix: string) {
   if (!Array.isArray(nodes) || nodes.length === 0) return null;
@@ -179,6 +222,13 @@ function renderBlockNode(node: TiptapNode, idx: number) {
           </table>
         </div>
       );
+    }
+
+    case 'image': {
+      const src = typeof node.attrs?.src === 'string' ? node.attrs.src : '';
+      const alt = typeof node.attrs?.alt === 'string' ? node.attrs.alt : 'Topic reference image';
+      const caption = typeof node.attrs?.caption === 'string' ? node.attrs.caption : undefined;
+      return <SafeNoteImage key={key} src={src} alt={alt} caption={caption} />;
     }
 
     default:

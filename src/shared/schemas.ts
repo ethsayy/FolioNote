@@ -204,6 +204,7 @@ export const noteCreationOptionsSchema = z.object({
   groupId: z.string().uuid().nullable().optional(),
   newGroupName: z.string().trim().max(60).optional(),
   translateToEnglish: z.boolean().default(false),
+  includeImages: z.boolean().default(false),
 });
 
 export type NoteCreationOptions = z.infer<typeof noteCreationOptionsSchema>;
@@ -247,6 +248,12 @@ export const studyNoteBlockSchema = z.discriminatedUnion('type', [
     type: z.literal('callout'),
     label: z.string().trim().min(1).max(120),
     text: z.string().trim().min(1).max(4_000),
+  }),
+  z.object({
+    type: z.literal('image'),
+    src: z.string().trim().min(1).max(2_048),
+    alt: z.string().trim().min(1).max(300),
+    caption: z.string().trim().max(300).optional(),
   }),
 ]);
 
@@ -292,6 +299,7 @@ export const generateNotesRequestSchema = z.object({
   groupId: z.string().uuid().nullable().optional(),
   newGroupName: z.string().trim().max(60).optional(),
   translateToEnglish: z.boolean().default(false),
+  includeImages: z.boolean().default(false),
   idempotencyKey: z
     .string()
     .trim()

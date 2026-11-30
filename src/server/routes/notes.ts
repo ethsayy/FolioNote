@@ -421,6 +421,7 @@ export function createNotesRouter(
         title: data.title,
         formattingProfile: profile.profileJson,
         translateToEnglish: data.translateToEnglish,
+        includeImages: data.includeImages,
         sources: data.sources.map((s) => ({
           fileName: s.fileName,
           text: s.text,

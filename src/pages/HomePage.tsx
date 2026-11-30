@@ -82,6 +82,7 @@ export function HomePage() {
   const [newGroupName, setNewGroupName] = useState('');
   const [formattingProfileId, setFormattingProfileId] = useState('default-study-notes');
   const [translateToEnglish, setTranslateToEnglish] = useState(false);
+  const [includeImages, setIncludeImages] = useState(false);
 
   const [profiles, setProfiles] = useState<FormattingProfileRecord[]>([]);
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
@@ -325,6 +326,7 @@ export function HomePage() {
           groupId: groupChoice !== 'none' && groupChoice !== 'new' ? groupChoice : null,
           newGroupName: groupChoice === 'new' ? newGroupName.trim() : undefined,
           translateToEnglish,
+          includeImages,
           idempotencyKey: pendingIdempotencyKeyRef.current,
           sources: sourcesPayload,
         }),
@@ -580,7 +582,18 @@ export function HomePage() {
                 </div>
               ) : null}
 
-              <div className="sm:col-span-2">
+              <div className="space-y-3 sm:col-span-2">
+                <SwitchSlider
+                  id="home-include-images-slider"
+                  checked={includeImages}
+                  onChange={(checked) => {
+                    resetIdempotencyKey();
+                    setIncludeImages(checked);
+                  }}
+                  label="Include topic images"
+                  description="Adds verified reference images only when directly relevant to the topic (for example, showing what an object, organism, or structure looks like)."
+                />
+
                 <SwitchSlider
                   id="home-translate-english-slider"
                   checked={translateToEnglish}
@@ -592,7 +605,7 @@ export function HomePage() {
                   description="Generates English study notes while keeping key original terms in parentheses — for example: good (galing)."
                 />
                 {translateToEnglish ? (
-                  <div className="mt-2 flex items-start gap-2 rounded-lg border border-[var(--accent-primary)]/30 bg-[var(--accent-soft)]/25 px-3 py-2 text-xs text-[var(--text-primary)]">
+                  <div className="flex items-start gap-2 rounded-lg border border-[var(--accent-primary)]/30 bg-[var(--accent-soft)]/25 px-3 py-2 text-xs text-[var(--text-primary)]">
                     <Languages
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]"
                       aria-hidden="true"
