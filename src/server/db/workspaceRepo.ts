@@ -11,6 +11,7 @@ import type {
 } from '../../shared/schemas';
 import { getServerConfig } from '../env';
 import { createPendingBuiltinProfileJson } from '../formatting/builtinReferences';
+import { resolveLocalDevBaseDir } from './localDevDir';
 import { purgeSupabaseBucketPrefix } from './supabaseStorageCleanup';
 
 export interface StoredUploadRecord {
@@ -145,7 +146,7 @@ export class LocalDevWorkspaceRepository implements WorkspaceRepository {
   private data: LocalWorkspaceStoreData;
 
   constructor(baseDir?: string) {
-    const resolvedBase = baseDir ?? path.resolve(process.cwd(), '.local-dev-data');
+    const resolvedBase = resolveLocalDevBaseDir(baseDir);
     this.storeFilePath = path.resolve(resolvedBase, 'workspace-store.json');
     this.storageRootDir = path.resolve(resolvedBase, 'storage');
     this.data = this.load();

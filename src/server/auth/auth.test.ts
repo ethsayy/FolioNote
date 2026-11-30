@@ -893,3 +893,103 @@ test('account deletion retries transient failures and withholds username release
   }
 });
 
+test('verifyPassword safely returns false on malformed or invalid scrypt hashes without throwing', async () => {
+  assert.equal(await verifyPassword('Password1!', ''), false);
+  assert.equal(await verifyPassword('Password1!', 'scrypt$bad$8$1$aa$bb'), false);
+  assert.equal(await verifyPassword('Password1!', 'scrypt$15$8$1$0011$2233'), false);
+  assert.equal(await verifyPassword('Password1!', 'scrypt$16384$0$1$0011$2233'), false);
+  assert.equal(await verifyPassword('Password1!', 'scrypt$16384$8$1$nothex$2233'), false);
+  assert.equal(await verifyPassword('Password1!', null as unknown as string), false);
+});
+
+test('login handles malformed JSON body with 400 and corrupted user hash with 401 instead of 500', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-login-hardening-'));
+  const repo = new LocalDevAuthRepository(path.join(tempDir, 'auth.json'));
+  const workspaceRepo = new LocalDevWorkspaceRepository(tempDir);
+  const notesRepo = new LocalDevNotesRepository(tempDir);
+  const quizzesRepo = new LocalDevQuizzesRepository(tempDir);
+
+  await repo.createUserWithProfile({
+    username: 'corrupt_hash_user',
+    passwordHash: 'scrypt$15$8$1$zz$yy',
+    recoveryKeyHash: 'invalid',
+    theme: 'light',
+  });
+
+  const app = createApp({
+    repo,
+    workspaceRepo,
+    notesRepo,
+    quizzesRepo,
+    config: loadServerConfig({
+      NODE_ENV: 'test',
+      ALLOW_LOCAL_DEV_STORE: 'true',
+      GEMINI_API_KEY: '',
+      SUPABASE_URL: '',
+      SUPABASE_SERVICE_ROLE_KEY: '',
+    }),
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const badJsonRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: '{"username": "broken"',
+    });
+    assert.equal(badJsonRes.status, 400);
+
+    const corruptHashRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({ username: 'corrupt_hash_user', password: 'AnyPassword1!' }),
+    });
+    assert.equal(corruptHashRes.status, 401);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('loadServerConfig treats blank optional env vars as defaults and classifySupabaseError handles column/transient errors as 503', () => {
+  const cfg = loadServerConfig({
+    NODE_ENV: '',
+    PORT: '',
+    GEMINI_MODEL: '',
+    DAILY_NOTE_QUOTA: '',
+    DAILY_QUIZ_QUOTA: '',
+    SESSION_TTL_DAYS: '',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+  });
+  assert.equal(cfg.nodeEnv, 'development');
+  assert.equal(cfg.port, 3000);
+  assert.equal(cfg.geminiModel, 'gemini-3.1-flash-lite');
+  assert.equal(cfg.dailyNoteQuota, 6);
+  assert.equal(cfg.dailyQuizQuota, 20);
+  assert.equal(cfg.sessionTtlDays, 14);
+
+  const missingColErr = classifySupabaseError('Failed to query user', {
+    code: '42703',
+    message: 'column users.deletion_status does not exist',
+  });
+  assert.ok(missingColErr instanceof DatabaseConfigurationError);
+  assert.equal(missingColErr.statusCode, 503);
+
+  const timeoutErr = classifySupabaseError('Failed to query user', {
+    message: 'ETIMEDOUT: connection timed out',
+  });
+  assert.ok(timeoutErr instanceof DatabaseConfigurationError);
+  assert.equal(timeoutErr.statusCode, 503);
+
+  const htmlGatewayErr = classifySupabaseError('Failed to query user', {
+    message: "Unexpected token '<', \"<html>502 Bad Gateway\" is not valid JSON",
+  });
+  assert.ok(htmlGatewayErr instanceof DatabaseConfigurationError);
+  assert.equal(htmlGatewayErr.statusCode, 503);
+});
+
+

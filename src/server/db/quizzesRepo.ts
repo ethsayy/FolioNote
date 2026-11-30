@@ -13,6 +13,7 @@ import type {
   QuizSummaryRecord,
 } from '../../shared/schemas';
 import { getServerConfig } from '../env';
+import { resolveLocalDevBaseDir } from './localDevDir';
 import { getNextUtcResetIso, getUtcDateKey } from './notesRepo';
 import { classifySupabaseError } from './supabaseError';
 
@@ -119,7 +120,7 @@ export class LocalDevQuizzesRepository implements QuizzesRepository {
   private lockChain: Promise<void> = Promise.resolve();
 
   constructor(baseDir?: string) {
-    const resolvedBase = baseDir ?? path.resolve(process.cwd(), '.local-dev-data');
+    const resolvedBase = resolveLocalDevBaseDir(baseDir);
     this.storeFilePath = path.resolve(resolvedBase, 'quizzes-store.json');
     this.data = this.load();
   }

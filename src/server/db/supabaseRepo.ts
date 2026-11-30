@@ -23,6 +23,18 @@ export class SupabaseAuthRepository implements AuthRepository {
     });
   }
 
+  private async runAuthQuery<T>(context: string, fn: () => PromiseLike<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof DatabaseConfigurationError || err instanceof ConflictError) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      throw classifySupabaseError(context, { message });
+    }
+  }
+
   async createUserWithProfile(input: {
     username: string;
     passwordHash: string;
@@ -77,47 +89,51 @@ export class SupabaseAuthRepository implements AuthRepository {
   }
 
   async findUserByUsername(username: string): Promise<StoredUser | null> {
-    const { data, error } = await this.client
-      .from('users')
-      .select('id, username, password_hash, recovery_key_hash, deletion_status, created_at')
-      .eq('username', username)
-      .maybeSingle();
+    return this.runAuthQuery('Failed to query user', async () => {
+      const { data, error } = await this.client
+        .from('users')
+        .select('id, username, password_hash, recovery_key_hash, deletion_status, created_at')
+        .eq('username', username)
+        .maybeSingle();
 
-    if (error) {
-      throw classifySupabaseError('Failed to query user', error);
-    }
-    if (!data) return null;
+      if (error) {
+        throw classifySupabaseError('Failed to query user', error);
+      }
+      if (!data) return null;
 
-    return {
-      id: data.id,
-      username: data.username,
-      passwordHash: data.password_hash,
-      recoveryKeyHash: data.recovery_key_hash,
-      deletionStatus: data.deletion_status as StoredUser['deletionStatus'],
-      createdAt: data.created_at,
-    };
+      return {
+        id: data.id,
+        username: data.username,
+        passwordHash: data.password_hash,
+        recoveryKeyHash: data.recovery_key_hash,
+        deletionStatus: data.deletion_status as StoredUser['deletionStatus'],
+        createdAt: data.created_at,
+      };
+    });
   }
 
   async findUserById(userId: string): Promise<StoredUser | null> {
-    const { data, error } = await this.client
-      .from('users')
-      .select('id, username, password_hash, recovery_key_hash, deletion_status, created_at')
-      .eq('id', userId)
-      .maybeSingle();
+    return this.runAuthQuery('Failed to query user by ID', async () => {
+      const { data, error } = await this.client
+        .from('users')
+        .select('id, username, password_hash, recovery_key_hash, deletion_status, created_at')
+        .eq('id', userId)
+        .maybeSingle();
 
-    if (error) {
-      throw classifySupabaseError('Failed to query user by ID', error);
-    }
-    if (!data) return null;
+      if (error) {
+        throw classifySupabaseError('Failed to query user by ID', error);
+      }
+      if (!data) return null;
 
-    return {
-      id: data.id,
-      username: data.username,
-      passwordHash: data.password_hash,
-      recoveryKeyHash: data.recovery_key_hash,
-      deletionStatus: data.deletion_status as StoredUser['deletionStatus'],
-      createdAt: data.created_at,
-    };
+      return {
+        id: data.id,
+        username: data.username,
+        passwordHash: data.password_hash,
+        recoveryKeyHash: data.recovery_key_hash,
+        deletionStatus: data.deletion_status as StoredUser['deletionStatus'],
+        createdAt: data.created_at,
+      };
+    });
   }
 
   async listUsersForAdmin(search?: string): Promise<AdminListedUser[]> {
@@ -146,22 +162,24 @@ export class SupabaseAuthRepository implements AuthRepository {
   }
 
   async getProfile(userId: string): Promise<UserProfile | null> {
-    const { data, error } = await this.client
-      .from('profiles')
-      .select('user_id, theme, updated_at')
-      .eq('user_id', userId)
-      .maybeSingle();
+    return this.runAuthQuery('Failed to load profile', async () => {
+      const { data, error } = await this.client
+        .from('profiles')
+        .select('user_id, theme, updated_at')
+        .eq('user_id', userId)
+        .maybeSingle();
 
-    if (error) {
-      throw classifySupabaseError('Failed to load profile', error);
-    }
-    if (!data) return null;
+      if (error) {
+        throw classifySupabaseError('Failed to load profile', error);
+      }
+      if (!data) return null;
 
-    return {
-      userId: data.user_id,
-      theme: data.theme as ThemeMode,
-      updatedAt: data.updated_at,
-    };
+      return {
+        userId: data.user_id,
+        theme: data.theme as ThemeMode,
+        updatedAt: data.updated_at,
+      };
+    });
   }
 
   async updateTheme(userId: string, theme: ThemeMode): Promise<UserProfile> {
@@ -188,28 +206,30 @@ export class SupabaseAuthRepository implements AuthRepository {
     tokenHash: string;
     expiresAt: string;
   }): Promise<StoredSession> {
-    const { data, error } = await this.client
-      .from('sessions')
-      .insert({
-        user_id: input.userId,
-        token_hash: input.tokenHash,
-        expires_at: input.expiresAt,
-      })
-      .select('id, user_id, token_hash, expires_at, created_at, last_seen_at')
-      .single();
+    return this.runAuthQuery('Failed to create session', async () => {
+      const { data, error } = await this.client
+        .from('sessions')
+        .insert({
+          user_id: input.userId,
+          token_hash: input.tokenHash,
+          expires_at: input.expiresAt,
+        })
+        .select('id, user_id, token_hash, expires_at, created_at, last_seen_at')
+        .single();
 
-    if (error) {
-      throw classifySupabaseError('Failed to create session', error);
-    }
+      if (error) {
+        throw classifySupabaseError('Failed to create session', error);
+      }
 
-    return {
-      id: data.id,
-      userId: data.user_id,
-      tokenHash: data.token_hash,
-      expiresAt: data.expires_at,
-      createdAt: data.created_at,
-      lastSeenAt: data.last_seen_at,
-    };
+      return {
+        id: data.id,
+        userId: data.user_id,
+        tokenHash: data.token_hash,
+        expiresAt: data.expires_at,
+        createdAt: data.created_at,
+        lastSeenAt: data.last_seen_at,
+      };
+    });
   }
 
   async findActiveSessionWithUser(tokenHash: string): Promise<{
@@ -217,46 +237,48 @@ export class SupabaseAuthRepository implements AuthRepository {
     user: PublicUser;
     profile: UserProfile;
   } | null> {
-    const nowIso = new Date().toISOString();
-    const { data: sessionRow, error: sessionErr } = await this.client
-      .from('sessions')
-      .select('id, user_id, token_hash, expires_at, created_at, last_seen_at')
-      .eq('token_hash', tokenHash)
-      .gt('expires_at', nowIso)
-      .maybeSingle();
+    return this.runAuthQuery('Failed to validate session', async () => {
+      const nowIso = new Date().toISOString();
+      const { data: sessionRow, error: sessionErr } = await this.client
+        .from('sessions')
+        .select('id, user_id, token_hash, expires_at, created_at, last_seen_at')
+        .eq('token_hash', tokenHash)
+        .gt('expires_at', nowIso)
+        .maybeSingle();
 
-    if (sessionErr) {
-      throw classifySupabaseError('Failed to validate session', sessionErr);
-    }
-    if (!sessionRow) return null;
+      if (sessionErr) {
+        throw classifySupabaseError('Failed to validate session', sessionErr);
+      }
+      if (!sessionRow) return null;
 
-    const user = await this.findUserById(sessionRow.user_id);
-    if (!user || user.deletionStatus !== 'active') {
-      return null;
-    }
+      const user = await this.findUserById(sessionRow.user_id);
+      if (!user || user.deletionStatus !== 'active') {
+        return null;
+      }
 
-    const profile = (await this.getProfile(user.id)) ?? {
-      userId: user.id,
-      theme: 'light' as ThemeMode,
-      updatedAt: user.createdAt,
-    };
+      const profile = (await this.getProfile(user.id)) ?? {
+        userId: user.id,
+        theme: 'light' as ThemeMode,
+        updatedAt: user.createdAt,
+      };
 
-    return {
-      session: {
-        id: sessionRow.id,
-        userId: sessionRow.user_id,
-        tokenHash: sessionRow.token_hash,
-        expiresAt: sessionRow.expires_at,
-        createdAt: sessionRow.created_at,
-        lastSeenAt: sessionRow.last_seen_at,
-      },
-      user: {
-        id: user.id,
-        username: user.username,
-        createdAt: user.createdAt,
-      },
-      profile,
-    };
+      return {
+        session: {
+          id: sessionRow.id,
+          userId: sessionRow.user_id,
+          tokenHash: sessionRow.token_hash,
+          expiresAt: sessionRow.expires_at,
+          createdAt: sessionRow.created_at,
+          lastSeenAt: sessionRow.last_seen_at,
+        },
+        user: {
+          id: user.id,
+          username: user.username,
+          createdAt: user.createdAt,
+        },
+        profile,
+      };
+    });
   }
 
   async touchSession(sessionId: string): Promise<void> {
@@ -402,26 +424,28 @@ export class SupabaseAuthRepository implements AuthRepository {
   }
 
   async getAdminCredential(username: string): Promise<StoredAdminCredential | null> {
-    const { data, error } = await this.client
-      .from('admin_credentials')
-      .select('username, password_hash, created_at, updated_at')
-      .eq('username', username)
-      .maybeSingle();
+    return this.runAuthQuery('Failed to read admin credentials', async () => {
+      const { data, error } = await this.client
+        .from('admin_credentials')
+        .select('username, password_hash, created_at, updated_at')
+        .eq('username', username)
+        .maybeSingle();
 
-    if (error) {
-      if (this.isMissingAdminMigration(error)) {
-        return null;
+      if (error) {
+        if (this.isMissingAdminMigration(error)) {
+          return null;
+        }
+        throw classifySupabaseError('Failed to read admin credentials', error);
       }
-      throw classifySupabaseError('Failed to read admin credentials', error);
-    }
-    if (!data) return null;
+      if (!data) return null;
 
-    return {
-      username: String(data.username),
-      passwordHash: String(data.password_hash),
-      createdAt: String(data.created_at),
-      updatedAt: String(data.updated_at),
-    };
+      return {
+        username: String(data.username),
+        passwordHash: String(data.password_hash),
+        createdAt: String(data.created_at),
+        updatedAt: String(data.updated_at),
+      };
+    });
   }
 
   async bootstrapAdminCredential(input: {
@@ -471,58 +495,62 @@ export class SupabaseAuthRepository implements AuthRepository {
     tokenHash: string;
     expiresAt: string;
   }): Promise<StoredAdminSession> {
-    const { data, error } = await this.client
-      .from('admin_sessions')
-      .insert({
-        username: input.username,
-        token_hash: input.tokenHash,
-        expires_at: input.expiresAt,
-      })
-      .select('id, username, token_hash, expires_at, created_at, last_seen_at')
-      .single();
+    return this.runAuthQuery('Failed to create admin session', async () => {
+      const { data, error } = await this.client
+        .from('admin_sessions')
+        .insert({
+          username: input.username,
+          token_hash: input.tokenHash,
+          expires_at: input.expiresAt,
+        })
+        .select('id, username, token_hash, expires_at, created_at, last_seen_at')
+        .single();
 
-    if (error) {
-      if (this.isMissingAdminMigration(error)) {
-        throw this.missingAdminMigrationError();
+      if (error) {
+        if (this.isMissingAdminMigration(error)) {
+          throw this.missingAdminMigrationError();
+        }
+        throw classifySupabaseError('Failed to create admin session', error);
       }
-      throw classifySupabaseError('Failed to create admin session', error);
-    }
 
-    return {
-      id: String(data.id),
-      username: String(data.username),
-      tokenHash: String(data.token_hash),
-      expiresAt: String(data.expires_at),
-      createdAt: String(data.created_at),
-      lastSeenAt: String(data.last_seen_at),
-    };
+      return {
+        id: String(data.id),
+        username: String(data.username),
+        tokenHash: String(data.token_hash),
+        expiresAt: String(data.expires_at),
+        createdAt: String(data.created_at),
+        lastSeenAt: String(data.last_seen_at),
+      };
+    });
   }
 
   async findActiveAdminSession(tokenHash: string): Promise<StoredAdminSession | null> {
-    const nowIso = new Date().toISOString();
-    const { data, error } = await this.client
-      .from('admin_sessions')
-      .select('id, username, token_hash, expires_at, created_at, last_seen_at')
-      .eq('token_hash', tokenHash)
-      .gt('expires_at', nowIso)
-      .maybeSingle();
+    return this.runAuthQuery('Failed to validate admin session', async () => {
+      const nowIso = new Date().toISOString();
+      const { data, error } = await this.client
+        .from('admin_sessions')
+        .select('id, username, token_hash, expires_at, created_at, last_seen_at')
+        .eq('token_hash', tokenHash)
+        .gt('expires_at', nowIso)
+        .maybeSingle();
 
-    if (error) {
-      if (this.isMissingAdminMigration(error)) {
-        return null;
+      if (error) {
+        if (this.isMissingAdminMigration(error)) {
+          return null;
+        }
+        throw classifySupabaseError('Failed to validate admin session', error);
       }
-      throw classifySupabaseError('Failed to validate admin session', error);
-    }
-    if (!data) return null;
+      if (!data) return null;
 
-    return {
-      id: String(data.id),
-      username: String(data.username),
-      tokenHash: String(data.token_hash),
-      expiresAt: String(data.expires_at),
-      createdAt: String(data.created_at),
-      lastSeenAt: String(data.last_seen_at),
-    };
+      return {
+        id: String(data.id),
+        username: String(data.username),
+        tokenHash: String(data.token_hash),
+        expiresAt: String(data.expires_at),
+        createdAt: String(data.created_at),
+        lastSeenAt: String(data.last_seen_at),
+      };
+    });
   }
 
   async touchAdminSession(sessionId: string): Promise<void> {

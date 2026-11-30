@@ -4,18 +4,48 @@ import express2 from "express";
 // src/server/env.ts
 import "dotenv/config";
 import { z } from "zod";
+function emptyToUndefined(value) {
+  if (typeof value === "string" && value.trim() === "") {
+    return void 0;
+  }
+  return value;
+}
+function normalizeNodeEnvInput(value) {
+  if (typeof value !== "string") return value;
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned) return void 0;
+  if (cleaned === "development" || cleaned === "production" || cleaned === "test") {
+    return cleaned;
+  }
+  return "production";
+}
 var envSchema = z.object({
-  NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
-  PORT: z.coerce.number().int().positive().default(3e3),
+  NODE_ENV: z.preprocess(
+    normalizeNodeEnvInput,
+    z.enum(["development", "production", "test"]).default("development")
+  ),
+  PORT: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(3e3)),
   APP_URL: z.string().optional().default(""),
   GEMINI_API_KEY: z.string().optional().default(""),
-  GEMINI_MODEL: z.string().min(1).default("gemini-3.1-flash-lite"),
+  GEMINI_MODEL: z.preprocess(
+    emptyToUndefined,
+    z.string().min(1).default("gemini-3.1-flash-lite")
+  ),
   SUPABASE_URL: z.string().optional().default(""),
   SUPABASE_ANON_KEY: z.string().optional().default(""),
   SUPABASE_SERVICE_ROLE_KEY: z.string().optional().default(""),
-  DAILY_NOTE_QUOTA: z.coerce.number().int().min(1).max(100).default(6),
-  DAILY_QUIZ_QUOTA: z.coerce.number().int().min(1).max(200).default(20),
-  SESSION_TTL_DAYS: z.coerce.number().int().min(1).max(60).default(14),
+  DAILY_NOTE_QUOTA: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1).max(100).default(6)
+  ),
+  DAILY_QUIZ_QUOTA: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1).max(200).default(20)
+  ),
+  SESSION_TTL_DAYS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1).max(60).default(14)
+  ),
   ADMIN_USERNAME: z.string().optional().default("admin"),
   ADMIN_PASSWORD: z.string().optional().default(""),
   ALLOW_LOCAL_DEV_STORE: z.string().optional().default("false"),
@@ -140,8 +170,38 @@ function getServerConfig() {
 
 // src/server/db/localDevRepo.ts
 import crypto from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
+
+// src/server/db/localDevDir.ts
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+var cachedFallbackBaseDir = null;
+function isDirWritable(dirPath) {
+  try {
+    if (!fs.existsSync(dirPath)) {
+      fs.mkdirSync(dirPath, { recursive: true, mode: 448 });
+    }
+    fs.accessSync(dirPath, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function resolveLocalDevBaseDir(explicitBaseDir) {
+  if (explicitBaseDir) {
+    return explicitBaseDir;
+  }
+  const preferred = path.resolve(process.cwd(), ".local-dev-data");
+  if (isDirWritable(preferred)) {
+    return preferred;
+  }
+  if (!cachedFallbackBaseDir) {
+    cachedFallbackBaseDir = path.join(os.tmpdir(), "folionote-local-dev-data");
+  }
+  return cachedFallbackBaseDir;
+}
 
 // src/server/db/types.ts
 var ConflictError = class extends Error {
@@ -154,13 +214,13 @@ var ConflictError = class extends Error {
 // src/server/db/localDevRepo.ts
 var LocalDevAuthRepository = class {
   constructor(storagePath) {
-    this.filePath = storagePath ?? path.resolve(process.cwd(), ".local-dev-data", "auth-store.json");
+    this.filePath = storagePath ?? path2.resolve(resolveLocalDevBaseDir(), "auth-store.json");
     this.data = this.loadFromDisk();
   }
   loadFromDisk() {
     try {
-      if (fs.existsSync(this.filePath)) {
-        const raw = fs.readFileSync(this.filePath, "utf8");
+      if (fs2.existsSync(this.filePath)) {
+        const raw = fs2.readFileSync(this.filePath, "utf8");
         const parsed = JSON.parse(raw);
         return {
           users: Array.isArray(parsed.users) ? parsed.users : [],
@@ -175,13 +235,13 @@ var LocalDevAuthRepository = class {
     return { users: [], profiles: [], sessions: [], adminCredentials: [], adminSessions: [] };
   }
   persist() {
-    const dir = path.dirname(this.filePath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true, mode: 448 });
+    const dir = path2.dirname(this.filePath);
+    if (!fs2.existsSync(dir)) {
+      fs2.mkdirSync(dir, { recursive: true, mode: 448 });
     }
     const tmpPath = `${this.filePath}.${crypto.randomUUID()}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(this.data, null, 2), { mode: 384 });
-    fs.renameSync(tmpPath, this.filePath);
+    fs2.writeFileSync(tmpPath, JSON.stringify(this.data, null, 2), { mode: 384 });
+    fs2.renameSync(tmpPath, this.filePath);
   }
   async createUserWithProfile(input) {
     const exists = this.data.users.some((u) => u.username === input.username);
@@ -438,9 +498,11 @@ function classifySupabaseError(context, err) {
   const rawMessage = err?.message ?? "Unknown database error";
   const code = err?.code ?? "";
   const combined = `${code} ${rawMessage} ${err?.details ?? ""} ${err?.hint ?? ""}`;
-  if (code === "42P01" || code === "PGRST205" || code === "PGRST202" || /Could not find the (table|function)|relation .* does not exist|schema cache/i.test(combined)) {
+  if (code === "42P01" || code === "42703" || code === "PGRST205" || code === "PGRST204" || code === "PGRST202" || /Could not find the (table|function|column)|relation .* does not exist|column .* does not exist|schema cache/i.test(
+    combined
+  )) {
     return new DatabaseConfigurationError(
-      "Database tables or RPC functions are missing in Supabase. Run supabase/migrations/0001_initial_schema.sql through 0006_school_canvas.sql in your Supabase SQL Editor.",
+      "Database tables, columns, or RPC functions are missing in Supabase. Run supabase/migrations/0001_initial_schema.sql through 0006_school_canvas.sql in your Supabase SQL Editor.",
       503
     );
   }
@@ -466,6 +528,14 @@ function classifySupabaseError(context, err) {
       503
     );
   }
+  if (/ETIMEDOUT|ECONNRESET|EAI_AGAIN|EPIPE|UND_ERR_|AbortError|TimeoutError|Unexpected token '<'|not valid JSON|\b(502|503|504|520|521|522|523|524|540)\b|Bad Gateway|Gateway Timeout|Project .* paused/i.test(
+    combined
+  )) {
+    return new DatabaseConfigurationError(
+      "Unable to reach Supabase right now. Check that your Supabase project is active (not paused) and try again in a moment.",
+      503
+    );
+  }
   return new Error(`${context}: ${rawMessage}`);
 }
 
@@ -478,6 +548,17 @@ var SupabaseAuthRepository = class {
         autoRefreshToken: false
       }
     });
+  }
+  async runAuthQuery(context, fn) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof DatabaseConfigurationError || err instanceof ConflictError) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      throw classifySupabaseError(context, { message });
+    }
   }
   async createUserWithProfile(input) {
     const { data: userRow, error: userErr } = await this.client.from("users").insert({
@@ -514,34 +595,38 @@ var SupabaseAuthRepository = class {
     };
   }
   async findUserByUsername(username) {
-    const { data, error } = await this.client.from("users").select("id, username, password_hash, recovery_key_hash, deletion_status, created_at").eq("username", username).maybeSingle();
-    if (error) {
-      throw classifySupabaseError("Failed to query user", error);
-    }
-    if (!data) return null;
-    return {
-      id: data.id,
-      username: data.username,
-      passwordHash: data.password_hash,
-      recoveryKeyHash: data.recovery_key_hash,
-      deletionStatus: data.deletion_status,
-      createdAt: data.created_at
-    };
+    return this.runAuthQuery("Failed to query user", async () => {
+      const { data, error } = await this.client.from("users").select("id, username, password_hash, recovery_key_hash, deletion_status, created_at").eq("username", username).maybeSingle();
+      if (error) {
+        throw classifySupabaseError("Failed to query user", error);
+      }
+      if (!data) return null;
+      return {
+        id: data.id,
+        username: data.username,
+        passwordHash: data.password_hash,
+        recoveryKeyHash: data.recovery_key_hash,
+        deletionStatus: data.deletion_status,
+        createdAt: data.created_at
+      };
+    });
   }
   async findUserById(userId) {
-    const { data, error } = await this.client.from("users").select("id, username, password_hash, recovery_key_hash, deletion_status, created_at").eq("id", userId).maybeSingle();
-    if (error) {
-      throw classifySupabaseError("Failed to query user by ID", error);
-    }
-    if (!data) return null;
-    return {
-      id: data.id,
-      username: data.username,
-      passwordHash: data.password_hash,
-      recoveryKeyHash: data.recovery_key_hash,
-      deletionStatus: data.deletion_status,
-      createdAt: data.created_at
-    };
+    return this.runAuthQuery("Failed to query user by ID", async () => {
+      const { data, error } = await this.client.from("users").select("id, username, password_hash, recovery_key_hash, deletion_status, created_at").eq("id", userId).maybeSingle();
+      if (error) {
+        throw classifySupabaseError("Failed to query user by ID", error);
+      }
+      if (!data) return null;
+      return {
+        id: data.id,
+        username: data.username,
+        passwordHash: data.password_hash,
+        recoveryKeyHash: data.recovery_key_hash,
+        deletionStatus: data.deletion_status,
+        createdAt: data.created_at
+      };
+    });
   }
   async listUsersForAdmin(search) {
     let query = this.client.from("users").select("id, username, deletion_status, created_at").order("created_at", { ascending: false }).limit(200);
@@ -561,16 +646,18 @@ var SupabaseAuthRepository = class {
     }));
   }
   async getProfile(userId) {
-    const { data, error } = await this.client.from("profiles").select("user_id, theme, updated_at").eq("user_id", userId).maybeSingle();
-    if (error) {
-      throw classifySupabaseError("Failed to load profile", error);
-    }
-    if (!data) return null;
-    return {
-      userId: data.user_id,
-      theme: data.theme,
-      updatedAt: data.updated_at
-    };
+    return this.runAuthQuery("Failed to load profile", async () => {
+      const { data, error } = await this.client.from("profiles").select("user_id, theme, updated_at").eq("user_id", userId).maybeSingle();
+      if (error) {
+        throw classifySupabaseError("Failed to load profile", error);
+      }
+      if (!data) return null;
+      return {
+        userId: data.user_id,
+        theme: data.theme,
+        updatedAt: data.updated_at
+      };
+    });
   }
   async updateTheme(userId, theme) {
     const { data, error } = await this.client.from("profiles").update({ theme }).eq("user_id", userId).select("user_id, theme, updated_at").single();
@@ -584,55 +671,59 @@ var SupabaseAuthRepository = class {
     };
   }
   async createSession(input) {
-    const { data, error } = await this.client.from("sessions").insert({
-      user_id: input.userId,
-      token_hash: input.tokenHash,
-      expires_at: input.expiresAt
-    }).select("id, user_id, token_hash, expires_at, created_at, last_seen_at").single();
-    if (error) {
-      throw classifySupabaseError("Failed to create session", error);
-    }
-    return {
-      id: data.id,
-      userId: data.user_id,
-      tokenHash: data.token_hash,
-      expiresAt: data.expires_at,
-      createdAt: data.created_at,
-      lastSeenAt: data.last_seen_at
-    };
+    return this.runAuthQuery("Failed to create session", async () => {
+      const { data, error } = await this.client.from("sessions").insert({
+        user_id: input.userId,
+        token_hash: input.tokenHash,
+        expires_at: input.expiresAt
+      }).select("id, user_id, token_hash, expires_at, created_at, last_seen_at").single();
+      if (error) {
+        throw classifySupabaseError("Failed to create session", error);
+      }
+      return {
+        id: data.id,
+        userId: data.user_id,
+        tokenHash: data.token_hash,
+        expiresAt: data.expires_at,
+        createdAt: data.created_at,
+        lastSeenAt: data.last_seen_at
+      };
+    });
   }
   async findActiveSessionWithUser(tokenHash) {
-    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const { data: sessionRow, error: sessionErr } = await this.client.from("sessions").select("id, user_id, token_hash, expires_at, created_at, last_seen_at").eq("token_hash", tokenHash).gt("expires_at", nowIso).maybeSingle();
-    if (sessionErr) {
-      throw classifySupabaseError("Failed to validate session", sessionErr);
-    }
-    if (!sessionRow) return null;
-    const user = await this.findUserById(sessionRow.user_id);
-    if (!user || user.deletionStatus !== "active") {
-      return null;
-    }
-    const profile = await this.getProfile(user.id) ?? {
-      userId: user.id,
-      theme: "light",
-      updatedAt: user.createdAt
-    };
-    return {
-      session: {
-        id: sessionRow.id,
-        userId: sessionRow.user_id,
-        tokenHash: sessionRow.token_hash,
-        expiresAt: sessionRow.expires_at,
-        createdAt: sessionRow.created_at,
-        lastSeenAt: sessionRow.last_seen_at
-      },
-      user: {
-        id: user.id,
-        username: user.username,
-        createdAt: user.createdAt
-      },
-      profile
-    };
+    return this.runAuthQuery("Failed to validate session", async () => {
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const { data: sessionRow, error: sessionErr } = await this.client.from("sessions").select("id, user_id, token_hash, expires_at, created_at, last_seen_at").eq("token_hash", tokenHash).gt("expires_at", nowIso).maybeSingle();
+      if (sessionErr) {
+        throw classifySupabaseError("Failed to validate session", sessionErr);
+      }
+      if (!sessionRow) return null;
+      const user = await this.findUserById(sessionRow.user_id);
+      if (!user || user.deletionStatus !== "active") {
+        return null;
+      }
+      const profile = await this.getProfile(user.id) ?? {
+        userId: user.id,
+        theme: "light",
+        updatedAt: user.createdAt
+      };
+      return {
+        session: {
+          id: sessionRow.id,
+          userId: sessionRow.user_id,
+          tokenHash: sessionRow.token_hash,
+          expiresAt: sessionRow.expires_at,
+          createdAt: sessionRow.created_at,
+          lastSeenAt: sessionRow.last_seen_at
+        },
+        user: {
+          id: user.id,
+          username: user.username,
+          createdAt: user.createdAt
+        },
+        profile
+      };
+    });
   }
   async touchSession(sessionId) {
     await this.client.from("sessions").update({ last_seen_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", sessionId);
@@ -722,20 +813,22 @@ var SupabaseAuthRepository = class {
     );
   }
   async getAdminCredential(username) {
-    const { data, error } = await this.client.from("admin_credentials").select("username, password_hash, created_at, updated_at").eq("username", username).maybeSingle();
-    if (error) {
-      if (this.isMissingAdminMigration(error)) {
-        return null;
+    return this.runAuthQuery("Failed to read admin credentials", async () => {
+      const { data, error } = await this.client.from("admin_credentials").select("username, password_hash, created_at, updated_at").eq("username", username).maybeSingle();
+      if (error) {
+        if (this.isMissingAdminMigration(error)) {
+          return null;
+        }
+        throw classifySupabaseError("Failed to read admin credentials", error);
       }
-      throw classifySupabaseError("Failed to read admin credentials", error);
-    }
-    if (!data) return null;
-    return {
-      username: String(data.username),
-      passwordHash: String(data.password_hash),
-      createdAt: String(data.created_at),
-      updatedAt: String(data.updated_at)
-    };
+      if (!data) return null;
+      return {
+        username: String(data.username),
+        passwordHash: String(data.password_hash),
+        createdAt: String(data.created_at),
+        updatedAt: String(data.updated_at)
+      };
+    });
   }
   async bootstrapAdminCredential(input) {
     const { error } = await this.client.from("admin_credentials").insert({
@@ -769,44 +862,48 @@ var SupabaseAuthRepository = class {
     }
   }
   async createAdminSession(input) {
-    const { data, error } = await this.client.from("admin_sessions").insert({
-      username: input.username,
-      token_hash: input.tokenHash,
-      expires_at: input.expiresAt
-    }).select("id, username, token_hash, expires_at, created_at, last_seen_at").single();
-    if (error) {
-      if (this.isMissingAdminMigration(error)) {
-        throw this.missingAdminMigrationError();
+    return this.runAuthQuery("Failed to create admin session", async () => {
+      const { data, error } = await this.client.from("admin_sessions").insert({
+        username: input.username,
+        token_hash: input.tokenHash,
+        expires_at: input.expiresAt
+      }).select("id, username, token_hash, expires_at, created_at, last_seen_at").single();
+      if (error) {
+        if (this.isMissingAdminMigration(error)) {
+          throw this.missingAdminMigrationError();
+        }
+        throw classifySupabaseError("Failed to create admin session", error);
       }
-      throw classifySupabaseError("Failed to create admin session", error);
-    }
-    return {
-      id: String(data.id),
-      username: String(data.username),
-      tokenHash: String(data.token_hash),
-      expiresAt: String(data.expires_at),
-      createdAt: String(data.created_at),
-      lastSeenAt: String(data.last_seen_at)
-    };
+      return {
+        id: String(data.id),
+        username: String(data.username),
+        tokenHash: String(data.token_hash),
+        expiresAt: String(data.expires_at),
+        createdAt: String(data.created_at),
+        lastSeenAt: String(data.last_seen_at)
+      };
+    });
   }
   async findActiveAdminSession(tokenHash) {
-    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const { data, error } = await this.client.from("admin_sessions").select("id, username, token_hash, expires_at, created_at, last_seen_at").eq("token_hash", tokenHash).gt("expires_at", nowIso).maybeSingle();
-    if (error) {
-      if (this.isMissingAdminMigration(error)) {
-        return null;
+    return this.runAuthQuery("Failed to validate admin session", async () => {
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const { data, error } = await this.client.from("admin_sessions").select("id, username, token_hash, expires_at, created_at, last_seen_at").eq("token_hash", tokenHash).gt("expires_at", nowIso).maybeSingle();
+      if (error) {
+        if (this.isMissingAdminMigration(error)) {
+          return null;
+        }
+        throw classifySupabaseError("Failed to validate admin session", error);
       }
-      throw classifySupabaseError("Failed to validate admin session", error);
-    }
-    if (!data) return null;
-    return {
-      id: String(data.id),
-      username: String(data.username),
-      tokenHash: String(data.token_hash),
-      expiresAt: String(data.expires_at),
-      createdAt: String(data.created_at),
-      lastSeenAt: String(data.last_seen_at)
-    };
+      if (!data) return null;
+      return {
+        id: String(data.id),
+        username: String(data.username),
+        tokenHash: String(data.token_hash),
+        expiresAt: String(data.expires_at),
+        createdAt: String(data.created_at),
+        lastSeenAt: String(data.last_seen_at)
+      };
+    });
   }
   async touchAdminSession(sessionId) {
     await this.client.from("admin_sessions").update({ last_seen_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", sessionId);
@@ -833,8 +930,8 @@ var SupabaseAuthRepository = class {
 
 // src/server/db/workspaceRepo.ts
 import crypto2 from "node:crypto";
-import fs2 from "node:fs";
-import path3 from "node:path";
+import fs3 from "node:fs";
+import path4 from "node:path";
 import { createClient as createClient2 } from "@supabase/supabase-js";
 
 // src/server/ai/formattingAnalyzer.ts
@@ -1382,7 +1479,7 @@ ${excerpt}
 import { XMLParser } from "fast-xml-parser";
 
 // src/server/parsers/security.ts
-import path2 from "node:path";
+import path3 from "node:path";
 import JSZip from "jszip";
 var DEFAULT_MAX_ZIP_ENTRIES = 1e3;
 var DEFAULT_MAX_ZIP_TOTAL_BYTES = 80 * 1024 * 1024;
@@ -1440,7 +1537,7 @@ function normalizeExtension(fileNameOrExt) {
   if (clean.startsWith(".") && !clean.includes("/") && !clean.includes("\\")) {
     return clean;
   }
-  return path2.posix.extname(clean);
+  return path3.posix.extname(clean);
 }
 function hasZipMagic(buffer) {
   if (buffer.length < 4) return false;
@@ -1572,11 +1669,11 @@ function isSafeZipEntryPath(entryName, maxDepth = DEFAULT_MAX_ZIP_DEPTH) {
 }
 function isDangerousZipEntry(entryName) {
   const lower = entryName.toLowerCase();
-  const base = path2.posix.basename(lower);
+  const base = path3.posix.basename(lower);
   if (lower.includes("vbaproject.bin") || lower.includes("vbadata.xml") || lower.includes("/activex/") || lower.startsWith("activex/") || lower.includes("/embeddings/")) {
     return true;
   }
-  const ext = path2.posix.extname(base);
+  const ext = path3.posix.extname(base);
   if (ext && REJECTED_ACTIVE_EXTENSIONS.has(ext)) {
     return true;
   }
@@ -1609,7 +1706,7 @@ async function inspectZipSafely(buffer, limits = {}) {
     if (entry.dir) continue;
     if (isDangerousZipEntry(entry.name)) {
       throw new Error(
-        `Archive contains macros, active content, or embedded scripts (${path2.posix.basename(entry.name)}), which are not permitted.`
+        `Archive contains macros, active content, or embedded scripts (${path3.posix.basename(entry.name)}), which are not permitted.`
       );
     }
     const internalData = entry._data;
@@ -2472,24 +2569,24 @@ function sanitizeExtensionForStorage(ext) {
   return clean;
 }
 function resolveConfinedPath(rootDir, relativePath) {
-  const normalizedRoot = path3.resolve(rootDir);
-  const resolved = path3.resolve(normalizedRoot, relativePath);
-  if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path3.sep)) {
+  const normalizedRoot = path4.resolve(rootDir);
+  const resolved = path4.resolve(normalizedRoot, relativePath);
+  if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path4.sep)) {
     throw new Error("Blocked unsafe storage path traversal attempt.");
   }
   return resolved;
 }
 var LocalDevWorkspaceRepository = class {
   constructor(baseDir) {
-    const resolvedBase = baseDir ?? path3.resolve(process.cwd(), ".local-dev-data");
-    this.storeFilePath = path3.resolve(resolvedBase, "workspace-store.json");
-    this.storageRootDir = path3.resolve(resolvedBase, "storage");
+    const resolvedBase = resolveLocalDevBaseDir(baseDir);
+    this.storeFilePath = path4.resolve(resolvedBase, "workspace-store.json");
+    this.storageRootDir = path4.resolve(resolvedBase, "storage");
     this.data = this.load();
   }
   load() {
     try {
-      if (fs2.existsSync(this.storeFilePath)) {
-        const raw = fs2.readFileSync(this.storeFilePath, "utf8");
+      if (fs3.existsSync(this.storeFilePath)) {
+        const raw = fs3.readFileSync(this.storeFilePath, "utf8");
         const parsed = JSON.parse(raw);
         return {
           uploads: Array.isArray(parsed.uploads) ? parsed.uploads : [],
@@ -2502,13 +2599,13 @@ var LocalDevWorkspaceRepository = class {
     return { uploads: [], formattingProfiles: [], formattingFiles: [] };
   }
   persist() {
-    const dir = path3.dirname(this.storeFilePath);
-    if (!fs2.existsSync(dir)) {
-      fs2.mkdirSync(dir, { recursive: true, mode: 448 });
+    const dir = path4.dirname(this.storeFilePath);
+    if (!fs3.existsSync(dir)) {
+      fs3.mkdirSync(dir, { recursive: true, mode: 448 });
     }
     const tmp = `${this.storeFilePath}.${crypto2.randomUUID()}.tmp`;
-    fs2.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 384 });
-    fs2.renameSync(tmp, this.storeFilePath);
+    fs3.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 384 });
+    fs3.renameSync(tmp, this.storeFilePath);
   }
   signLocalUploadToken(payload) {
     const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
@@ -2535,7 +2632,7 @@ var LocalDevWorkspaceRepository = class {
   async createUploadIntent(input) {
     const uploadId = crypto2.randomUUID();
     const safeExt = sanitizeExtensionForStorage(input.extension);
-    const storagePath = path3.posix.join(input.userId, `${uploadId}${safeExt}`);
+    const storagePath = path4.posix.join(input.userId, `${uploadId}${safeExt}`);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const expiresAtMs = Date.now() + 10 * 60 * 1e3;
     const record = {
@@ -2580,8 +2677,8 @@ var LocalDevWorkspaceRepository = class {
     }
     const bucketRoot = resolveConfinedPath(this.storageRootDir, record.bucket);
     const targetFile = resolveConfinedPath(bucketRoot, record.storagePath);
-    fs2.mkdirSync(path3.dirname(targetFile), { recursive: true, mode: 448 });
-    fs2.writeFileSync(targetFile, input.bytes, { mode: 384 });
+    fs3.mkdirSync(path4.dirname(targetFile), { recursive: true, mode: 448 });
+    fs3.writeFileSync(targetFile, input.bytes, { mode: 384 });
   }
   async findUploadByIdForUser(uploadId, userId) {
     const found = this.data.uploads.find(
@@ -2609,17 +2706,17 @@ var LocalDevWorkspaceRepository = class {
   async readUploadBytes(upload) {
     const bucketRoot = resolveConfinedPath(this.storageRootDir, upload.bucket);
     const filePath = resolveConfinedPath(bucketRoot, upload.storagePath);
-    if (!fs2.existsSync(filePath)) {
+    if (!fs3.existsSync(filePath)) {
       throw new Error("Uploaded file bytes were not found in storage. Please upload again.");
     }
-    return fs2.readFileSync(filePath);
+    return fs3.readFileSync(filePath);
   }
   removeLocalStorageObject(bucket, storagePath) {
     try {
       const bucketRoot = resolveConfinedPath(this.storageRootDir, bucket);
       const filePath = resolveConfinedPath(bucketRoot, storagePath);
-      if (fs2.existsSync(filePath)) {
-        fs2.unlinkSync(filePath);
+      if (fs3.existsSync(filePath)) {
+        fs3.unlinkSync(filePath);
       }
     } catch {
     }
@@ -2712,8 +2809,8 @@ var LocalDevWorkspaceRepository = class {
   }
   copyUploadToFormattingFile(upload, userId, profileId) {
     const fileId = crypto2.randomUUID();
-    const ext = sanitizeExtensionForStorage(path3.posix.extname(upload.storagePath));
-    const destRelPath = path3.posix.join(userId, profileId, `${fileId}${ext}`);
+    const ext = sanitizeExtensionForStorage(path4.posix.extname(upload.storagePath));
+    const destRelPath = path4.posix.join(userId, profileId, `${fileId}${ext}`);
     const srcAbs = resolveConfinedPath(
       resolveConfinedPath(this.storageRootDir, upload.bucket),
       upload.storagePath
@@ -2722,11 +2819,11 @@ var LocalDevWorkspaceRepository = class {
       resolveConfinedPath(this.storageRootDir, "formatting-references"),
       destRelPath
     );
-    if (!fs2.existsSync(srcAbs)) {
+    if (!fs3.existsSync(srcAbs)) {
       throw new Error(`Reference upload ${upload.originalName} has no stored bytes.`);
     }
-    fs2.mkdirSync(path3.dirname(destAbs), { recursive: true, mode: 448 });
-    fs2.copyFileSync(srcAbs, destAbs);
+    fs3.mkdirSync(path4.dirname(destAbs), { recursive: true, mode: 448 });
+    fs3.copyFileSync(srcAbs, destAbs);
     return {
       id: fileId,
       profileId,
@@ -2835,8 +2932,8 @@ var LocalDevWorkspaceRepository = class {
     for (const bucket of ["source-uploads", "formatting-references"]) {
       const bucketRoot = resolveConfinedPath(this.storageRootDir, bucket);
       const userDir = resolveConfinedPath(bucketRoot, userId);
-      if (fs2.existsSync(userDir)) {
-        fs2.rmSync(userDir, { recursive: true, force: true });
+      if (fs3.existsSync(userDir)) {
+        fs3.rmSync(userDir, { recursive: true, force: true });
       }
     }
     const prevUploads = this.data.uploads.length;
@@ -3096,7 +3193,7 @@ var SupabaseWorkspaceRepository = class {
     for (const upload of uploads) {
       const bytes = await this.readUploadBytes(upload);
       const fileId = crypto2.randomUUID();
-      const ext = sanitizeExtensionForStorage(path3.posix.extname(upload.storagePath));
+      const ext = sanitizeExtensionForStorage(path4.posix.extname(upload.storagePath));
       const destPath = `${userId}/${profileId}/${fileId}${ext}`;
       const { error: uploadErr } = await this.client.storage.from("formatting-references").upload(destPath, bytes, {
         contentType: upload.mimeType || "application/octet-stream",
@@ -3225,8 +3322,8 @@ var SupabaseWorkspaceRepository = class {
 
 // src/server/db/notesRepo.ts
 import crypto3 from "node:crypto";
-import fs3 from "node:fs";
-import path4 from "node:path";
+import fs4 from "node:fs";
+import path5 from "node:path";
 import { createClient as createClient3 } from "@supabase/supabase-js";
 
 // src/shared/tiptapSanitizer.ts
@@ -3592,9 +3689,9 @@ function normalizeGroupName(name) {
   return name.trim().toLowerCase().replace(/\s+/g, " ");
 }
 function resolveConfinedPath2(rootDir, relativePath) {
-  const normalizedRoot = path4.resolve(rootDir);
-  const resolved = path4.resolve(normalizedRoot, relativePath);
-  if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path4.sep)) {
+  const normalizedRoot = path5.resolve(rootDir);
+  const resolved = path5.resolve(normalizedRoot, relativePath);
+  if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path5.sep)) {
     throw new Error("Blocked unsafe storage path traversal attempt.");
   }
   return resolved;
@@ -3610,9 +3707,9 @@ function getNextUtcResetIso(now = /* @__PURE__ */ new Date()) {
 var LocalDevNotesRepository = class {
   constructor(baseDir) {
     this.lockChain = Promise.resolve();
-    const resolvedBase = baseDir ?? path4.resolve(process.cwd(), ".local-dev-data");
-    this.storeFilePath = path4.resolve(resolvedBase, "notes-store.json");
-    this.storageRootDir = path4.resolve(resolvedBase, "storage");
+    const resolvedBase = resolveLocalDevBaseDir(baseDir);
+    this.storeFilePath = path5.resolve(resolvedBase, "notes-store.json");
+    this.storageRootDir = path5.resolve(resolvedBase, "storage");
     this.data = this.load();
   }
   getUtcDateKey(now = /* @__PURE__ */ new Date()) {
@@ -3636,8 +3733,8 @@ var LocalDevNotesRepository = class {
   }
   load() {
     try {
-      if (fs3.existsSync(this.storeFilePath)) {
-        const raw = fs3.readFileSync(this.storeFilePath, "utf8");
+      if (fs4.existsSync(this.storeFilePath)) {
+        const raw = fs4.readFileSync(this.storeFilePath, "utf8");
         const parsed = JSON.parse(raw);
         return {
           groups: Array.isArray(parsed.groups) ? parsed.groups : [],
@@ -3650,13 +3747,13 @@ var LocalDevNotesRepository = class {
     return { groups: [], notes: [], generationUsage: [] };
   }
   persist() {
-    const dir = path4.dirname(this.storeFilePath);
-    if (!fs3.existsSync(dir)) {
-      fs3.mkdirSync(dir, { recursive: true, mode: 448 });
+    const dir = path5.dirname(this.storeFilePath);
+    if (!fs4.existsSync(dir)) {
+      fs4.mkdirSync(dir, { recursive: true, mode: 448 });
     }
     const tmp = `${this.storeFilePath}.${crypto3.randomUUID()}.tmp`;
-    fs3.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 384 });
-    fs3.renameSync(tmp, this.storeFilePath);
+    fs4.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 384 });
+    fs4.renameSync(tmp, this.storeFilePath);
   }
   buildQuotaStatusSync(userId, dailyLimit, now) {
     const dateKey = this.getUtcDateKey(now);
@@ -4006,7 +4103,7 @@ var LocalDevNotesRepository = class {
       for (const relPath of pathsToRemove) {
         try {
           const abs = resolveConfinedPath2(bucketRoot, relPath);
-          if (fs3.existsSync(abs)) fs3.unlinkSync(abs);
+          if (fs4.existsSync(abs)) fs4.unlinkSync(abs);
         } catch {
         }
       }
@@ -4028,26 +4125,26 @@ var LocalDevNotesRepository = class {
     };
   }
   async saveDocxExport(input) {
-    const relPath = path4.posix.join(input.userId, input.noteId, `rev-${input.revision}.docx`);
+    const relPath = path5.posix.join(input.userId, input.noteId, `rev-${input.revision}.docx`);
     const bucketRoot = resolveConfinedPath2(this.storageRootDir, "note-exports");
     const targetFile = resolveConfinedPath2(bucketRoot, relPath);
-    fs3.mkdirSync(path4.dirname(targetFile), { recursive: true, mode: 448 });
-    fs3.writeFileSync(targetFile, input.buffer, { mode: 384 });
+    fs4.mkdirSync(path5.dirname(targetFile), { recursive: true, mode: 448 });
+    fs4.writeFileSync(targetFile, input.buffer, { mode: 384 });
     return this.runSerialized(() => {
       const note = this.data.notes.find(
         (n) => n.id === input.noteId && n.userId === input.userId
       );
       if (!note) {
         try {
-          if (fs3.existsSync(targetFile)) fs3.unlinkSync(targetFile);
+          if (fs4.existsSync(targetFile)) fs4.unlinkSync(targetFile);
         } catch {
         }
         throw new Error("Note not found.");
       }
       if (note.revision > input.revision) {
         try {
-          if (note.docxStoragePath !== relPath && fs3.existsSync(targetFile)) {
-            fs3.unlinkSync(targetFile);
+          if (note.docxStoragePath !== relPath && fs4.existsSync(targetFile)) {
+            fs4.unlinkSync(targetFile);
           }
         } catch {
         }
@@ -4061,7 +4158,7 @@ var LocalDevNotesRepository = class {
       if (prevPath && prevPath !== relPath) {
         try {
           const prevAbs = resolveConfinedPath2(bucketRoot, prevPath);
-          if (fs3.existsSync(prevAbs)) fs3.unlinkSync(prevAbs);
+          if (fs4.existsSync(prevAbs)) fs4.unlinkSync(prevAbs);
         } catch {
         }
       }
@@ -4086,10 +4183,10 @@ var LocalDevNotesRepository = class {
     }
     const bucketRoot = resolveConfinedPath2(this.storageRootDir, "note-exports");
     const filePath = resolveConfinedPath2(bucketRoot, note.docxStoragePath);
-    if (!fs3.existsSync(filePath)) {
+    if (!fs4.existsSync(filePath)) {
       throw new Error("DOCX file was not found in storage. Click Retry DOCX export.");
     }
-    return fs3.readFileSync(filePath);
+    return fs4.readFileSync(filePath);
   }
   async purgeUserNotesData(userId) {
     await this.runSerialized(() => {
@@ -4099,14 +4196,14 @@ var LocalDevNotesRepository = class {
         if (note.docxStoragePath) {
           try {
             const abs = resolveConfinedPath2(bucketRoot, note.docxStoragePath);
-            if (fs3.existsSync(abs)) fs3.unlinkSync(abs);
+            if (fs4.existsSync(abs)) fs4.unlinkSync(abs);
           } catch {
           }
         }
       }
       const userExportDir = resolveConfinedPath2(bucketRoot, userId);
-      if (fs3.existsSync(userExportDir)) {
-        fs3.rmSync(userExportDir, { recursive: true, force: true });
+      if (fs4.existsSync(userExportDir)) {
+        fs4.rmSync(userExportDir, { recursive: true, force: true });
       }
       const prevNotes = this.data.notes.length;
       const prevGroups = this.data.groups.length;
@@ -4618,14 +4715,14 @@ var SupabaseNotesRepository = class {
 
 // src/server/db/quizzesRepo.ts
 import crypto4 from "node:crypto";
-import fs4 from "node:fs";
-import path5 from "node:path";
+import fs5 from "node:fs";
+import path6 from "node:path";
 import { createClient as createClient4 } from "@supabase/supabase-js";
 var LocalDevQuizzesRepository = class {
   constructor(baseDir) {
     this.lockChain = Promise.resolve();
-    const resolvedBase = baseDir ?? path5.resolve(process.cwd(), ".local-dev-data");
-    this.storeFilePath = path5.resolve(resolvedBase, "quizzes-store.json");
+    const resolvedBase = resolveLocalDevBaseDir(baseDir);
+    this.storeFilePath = path6.resolve(resolvedBase, "quizzes-store.json");
     this.data = this.load();
   }
   async runSerialized(fn) {
@@ -4643,8 +4740,8 @@ var LocalDevQuizzesRepository = class {
   }
   load() {
     try {
-      if (fs4.existsSync(this.storeFilePath)) {
-        const raw = fs4.readFileSync(this.storeFilePath, "utf8");
+      if (fs5.existsSync(this.storeFilePath)) {
+        const raw = fs5.readFileSync(this.storeFilePath, "utf8");
         const parsed = JSON.parse(raw);
         return {
           quizzes: Array.isArray(parsed.quizzes) ? parsed.quizzes : [],
@@ -4657,13 +4754,13 @@ var LocalDevQuizzesRepository = class {
     return { quizzes: [], attempts: [], quizUsage: [] };
   }
   persist() {
-    const dir = path5.dirname(this.storeFilePath);
-    if (!fs4.existsSync(dir)) {
-      fs4.mkdirSync(dir, { recursive: true, mode: 448 });
+    const dir = path6.dirname(this.storeFilePath);
+    if (!fs5.existsSync(dir)) {
+      fs5.mkdirSync(dir, { recursive: true, mode: 448 });
     }
     const tmp = `${this.storeFilePath}.${crypto4.randomUUID()}.tmp`;
-    fs4.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 384 });
-    fs4.renameSync(tmp, this.storeFilePath);
+    fs5.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 384 });
+    fs5.renameSync(tmp, this.storeFilePath);
   }
   buildQuotaStatusSync(userId, dailyLimit, now) {
     const dateKey = getUtcDateKey(now);
@@ -5257,8 +5354,8 @@ var SupabaseQuizzesRepository = class {
 
 // src/server/db/schoolLocalDevRepo.ts
 import crypto5 from "node:crypto";
-import fs5 from "node:fs";
-import path6 from "node:path";
+import fs6 from "node:fs";
+import path7 from "node:path";
 
 // src/server/db/schoolRepo.ts
 var SchoolNotFoundError = class extends Error {
@@ -5309,8 +5406,8 @@ function toPublicConnection(conn) {
 var LocalDevSchoolRepository = class {
   constructor(baseDir, resolveNotesRepo) {
     this.lockChain = Promise.resolve();
-    const resolvedBase = baseDir ?? path6.resolve(process.cwd(), ".local-dev-data");
-    this.storeFilePath = path6.resolve(resolvedBase, "school-store.json");
+    const resolvedBase = resolveLocalDevBaseDir(baseDir);
+    this.storeFilePath = path7.resolve(resolvedBase, "school-store.json");
     this.resolveNotesRepo = resolveNotesRepo;
     this.data = this.load();
   }
@@ -5330,8 +5427,8 @@ var LocalDevSchoolRepository = class {
   load() {
     const empty = createEmptyStore();
     try {
-      if (fs5.existsSync(this.storeFilePath)) {
-        const raw = fs5.readFileSync(this.storeFilePath, "utf8");
+      if (fs6.existsSync(this.storeFilePath)) {
+        const raw = fs6.readFileSync(this.storeFilePath, "utf8");
         const parsed = JSON.parse(raw);
         return {
           connections: Array.isArray(parsed.connections) ? parsed.connections : empty.connections,
@@ -5354,13 +5451,13 @@ var LocalDevSchoolRepository = class {
     return empty;
   }
   persist() {
-    const dir = path6.dirname(this.storeFilePath);
-    if (!fs5.existsSync(dir)) {
-      fs5.mkdirSync(dir, { recursive: true, mode: 448 });
+    const dir = path7.dirname(this.storeFilePath);
+    if (!fs6.existsSync(dir)) {
+      fs6.mkdirSync(dir, { recursive: true, mode: 448 });
     }
     const tmp = `${this.storeFilePath}.${crypto5.randomUUID()}.tmp`;
-    fs5.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 384 });
-    fs5.renameSync(tmp, this.storeFilePath);
+    fs6.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 384 });
+    fs6.renameSync(tmp, this.storeFilePath);
   }
   purgeConnectionResourcesSync(connectionId, userId) {
     const removedCourseIds = new Set(
@@ -7660,6 +7757,9 @@ async function hashSecret(secret) {
   return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString("hex")}$${derived.toString("hex")}`;
 }
 async function verifySecret(secret, storedHash) {
+  if (typeof secret !== "string" || typeof storedHash !== "string") {
+    return false;
+  }
   const parts = storedHash.split("$");
   if (parts.length !== 6 || parts[0] !== "scrypt") {
     return false;
@@ -7669,21 +7769,28 @@ async function verifySecret(secret, storedHash) {
   const p = Number(parts[3]);
   const saltHex = parts[4];
   const hashHex = parts[5];
-  if (!Number.isFinite(n) || !Number.isFinite(r) || !Number.isFinite(p) || !saltHex || !hashHex) {
+  if (!Number.isSafeInteger(n) || !Number.isSafeInteger(r) || !Number.isSafeInteger(p) || n < 2 || (n & n - 1) !== 0 || r < 1 || p < 1 || !saltHex || !hashHex || saltHex.length % 2 !== 0 || hashHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(saltHex) || !/^[0-9a-f]+$/i.test(hashHex)) {
     return false;
   }
   const salt = Buffer.from(saltHex, "hex");
   const expected = Buffer.from(hashHex, "hex");
-  const derived = await new Promise((resolve, reject) => {
-    crypto6.scrypt(secret, salt, expected.length, { N: n, r, p }, (err, key) => {
-      if (err) reject(err);
-      else resolve(key);
-    });
-  });
-  if (derived.length !== expected.length) {
+  if (salt.length === 0 || expected.length === 0) {
     return false;
   }
-  return crypto6.timingSafeEqual(derived, expected);
+  try {
+    const derived = await new Promise((resolve, reject) => {
+      crypto6.scrypt(secret, salt, expected.length, { N: n, r, p }, (err, key) => {
+        if (err) reject(err);
+        else resolve(key);
+      });
+    });
+    if (derived.length !== expected.length) {
+      return false;
+    }
+    return crypto6.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 var DUMMY_PASSWORD_HASH = "scrypt$16384$8$1$000102030405060708090a0b0c0d0e0f$000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f";
 async function hashPassword(password) {
@@ -7782,11 +7889,12 @@ function isHttpsRequest(req, appUrl = "") {
   return false;
 }
 function setNamedCookie(res, req, name, value, maxAgeSec, appUrl = "") {
+  const safeMaxAge = Number.isFinite(maxAgeSec) ? Math.max(0, Math.floor(maxAgeSec)) : 0;
   const parts = [
     `${name}=${encodeURIComponent(value)}`,
     "Path=/",
     "HttpOnly",
-    `Max-Age=${Math.max(0, maxAgeSec)}`
+    `Max-Age=${safeMaxAge}`
   ];
   if (isHttpsRequest(req, appUrl)) {
     parts.push("Secure", "SameSite=None", "Partitioned");
@@ -8109,7 +8217,8 @@ function resetAllRateLimitsForUser(userId) {
 // src/server/routes/admin.ts
 function getClientIpKey(req, suffix) {
   const forwarded = req.headers["x-forwarded-for"];
-  const ip = (typeof forwarded === "string" ? forwarded.split(",")[0].trim() : "") || req.ip || "unknown";
+  const rawForwarded = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  const ip = (typeof rawForwarded === "string" ? rawForwarded.split(",")[0].trim() : "") || req.ip || "unknown";
   return `${ip}:${suffix}`;
 }
 function createAdminRouter(repo, notesRepo, quizzesRepo, config) {
@@ -8463,7 +8572,8 @@ async function executeAccountDeletion({
 // src/server/routes/auth.ts
 function getClientKey(req, suffix) {
   const forwarded = req.headers["x-forwarded-for"];
-  const ip = (typeof forwarded === "string" ? forwarded.split(",")[0].trim() : "") || req.ip || "unknown";
+  const rawForwarded = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  const ip = (typeof rawForwarded === "string" ? rawForwarded.split(",")[0].trim() : "") || req.ip || "unknown";
   return `${ip}:${suffix}`;
 }
 function createAuthRouter(repo, config, deps = {}) {
@@ -14443,7 +14553,8 @@ var aiEstimateRateLimiter = registerUserRateLimiter(
 );
 function getClientKey2(req, suffix) {
   const forwarded = req.headers["x-forwarded-for"];
-  const ip = (typeof forwarded === "string" ? forwarded.split(",")[0].trim() : "") || req.ip || "unknown";
+  const rawForwarded = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  const ip = (typeof rawForwarded === "string" ? rawForwarded.split(",")[0].trim() : "") || req.ip || "unknown";
   return `${ip}:${suffix}`;
 }
 function sanitizePublicConnection(conn) {
@@ -15630,6 +15741,15 @@ function createApp(options = {}) {
       res.status(err.statusCode).json({ error: err.message });
       return;
     }
+    const errObj = err;
+    if (errObj?.type === "entity.parse.failed" || errObj?.status === 400 || errObj?.statusCode === 400) {
+      res.status(400).json({ error: "Invalid JSON request body." });
+      return;
+    }
+    if (errObj?.type === "entity.too.large" || errObj?.status === 413 || errObj?.statusCode === 413) {
+      res.status(413).json({ error: "Request payload is too large." });
+      return;
+    }
     const message = err instanceof Error ? err.message : "Unexpected server error";
     if (config.nodeEnv !== "test") {
       console.error("[server error]", message);
@@ -15664,6 +15784,7 @@ async function handler(req, res) {
       };
       res.on("finish", done);
       res.on("close", done);
+      res.on("error", done);
       cachedApp(req, res);
     });
   } catch (error) {

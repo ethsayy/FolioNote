@@ -13,6 +13,7 @@ import type {
   StudyNote,
   TiptapDoc,
 } from '../../shared/schemas';
+import { resolveLocalDevBaseDir } from './localDevDir';
 import { classifySupabaseError } from './supabaseError';
 import { purgeSupabaseBucketPrefix } from './supabaseStorageCleanup';
 import { ConflictError } from './types';
@@ -191,7 +192,7 @@ export class LocalDevNotesRepository implements NotesRepository {
   private lockChain: Promise<void> = Promise.resolve();
 
   constructor(baseDir?: string) {
-    const resolvedBase = baseDir ?? path.resolve(process.cwd(), '.local-dev-data');
+    const resolvedBase = resolveLocalDevBaseDir(baseDir);
     this.storeFilePath = path.resolve(resolvedBase, 'notes-store.json');
     this.storageRootDir = path.resolve(resolvedBase, 'storage');
     this.data = this.load();

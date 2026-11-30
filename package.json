@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build && esbuild src/server/vercelHandler.ts --bundle --platform=node --target=node20 --format=esm --packages=external --outfile=api/index.mjs",
@@ -37,7 +40,7 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "react-router-dom": "^7.18.7",
-    "sanitize-html": "^2.18.2",
+    "sanitize-html": "2.17.3",
     "tesseract.js": "^7.0.0",
     "vite": "^8.3.0",
     "zod": "^4.6.7"

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PublicUser, ThemeMode, UserProfile } from '../../shared/schemas';
+import { resolveLocalDevBaseDir } from './localDevDir';
 import {
   ConflictError,
   type AdminListedUser,
@@ -26,7 +27,7 @@ export class LocalDevAuthRepository implements AuthRepository {
 
   constructor(storagePath?: string) {
     this.filePath =
-      storagePath ?? path.resolve(process.cwd(), '.local-dev-data', 'auth-store.json');
+      storagePath ?? path.resolve(resolveLocalDevBaseDir(), 'auth-store.json');
     this.data = this.loadFromDisk();
   }
 

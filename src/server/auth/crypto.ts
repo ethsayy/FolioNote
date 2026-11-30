@@ -30,6 +30,10 @@ export async function hashSecret(secret: string): Promise<string> {
 }
 
 export async function verifySecret(secret: string, storedHash: string): Promise<boolean> {
+  if (typeof secret !== 'string' || typeof storedHash !== 'string') {
+    return false;
+  }
+
   const parts = storedHash.split('$');
   if (parts.length !== 6 || parts[0] !== 'scrypt') {
     return false;
@@ -41,25 +45,46 @@ export async function verifySecret(secret: string, storedHash: string): Promise<
   const saltHex = parts[4];
   const hashHex = parts[5];
 
-  if (!Number.isFinite(n) || !Number.isFinite(r) || !Number.isFinite(p) || !saltHex || !hashHex) {
+  if (
+    !Number.isSafeInteger(n) ||
+    !Number.isSafeInteger(r) ||
+    !Number.isSafeInteger(p) ||
+    n < 2 ||
+    (n & (n - 1)) !== 0 ||
+    r < 1 ||
+    p < 1 ||
+    !saltHex ||
+    !hashHex ||
+    saltHex.length % 2 !== 0 ||
+    hashHex.length % 2 !== 0 ||
+    !/^[0-9a-f]+$/i.test(saltHex) ||
+    !/^[0-9a-f]+$/i.test(hashHex)
+  ) {
     return false;
   }
 
   const salt = Buffer.from(saltHex, 'hex');
   const expected = Buffer.from(hashHex, 'hex');
-
-  const derived = await new Promise<Buffer>((resolve, reject) => {
-    crypto.scrypt(secret, salt, expected.length, { N: n, r, p }, (err, key) => {
-      if (err) reject(err);
-      else resolve(key);
-    });
-  });
-
-  if (derived.length !== expected.length) {
+  if (salt.length === 0 || expected.length === 0) {
     return false;
   }
 
-  return crypto.timingSafeEqual(derived, expected);
+  try {
+    const derived = await new Promise<Buffer>((resolve, reject) => {
+      crypto.scrypt(secret, salt, expected.length, { N: n, r, p }, (err, key) => {
+        if (err) reject(err);
+        else resolve(key);
+      });
+    });
+
+    if (derived.length !== expected.length) {
+      return false;
+    }
+
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 // Precomputed dummy scrypt hash to equalize timing when a username is not found on login.

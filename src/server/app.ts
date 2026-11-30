@@ -116,6 +116,17 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(err.statusCode).json({ error: err.message });
       return;
     }
+
+    const errObj = err as { status?: number; statusCode?: number; type?: string } | null;
+    if (errObj?.type === 'entity.parse.failed' || errObj?.status === 400 || errObj?.statusCode === 400) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413 || errObj?.statusCode === 413) {
+      res.status(413).json({ error: 'Request payload is too large.' });
+      return;
+    }
+
     const message = err instanceof Error ? err.message : 'Unexpected server error';
     if (config.nodeEnv !== 'test') {
       console.error('[server error]', message);

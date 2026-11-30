@@ -37,9 +37,10 @@ export async function apiRequest<T>(
   const rawText = await response.text();
 
   let payload: Record<string, unknown> | null = null;
-  if (rawText && contentType.includes('application/json')) {
+  const trimmedText = rawText.trim();
+  if (trimmedText && (contentType.includes('application/json') || trimmedText.startsWith('{'))) {
     try {
-      payload = JSON.parse(rawText) as Record<string, unknown>;
+      payload = JSON.parse(trimmedText) as Record<string, unknown>;
     } catch {
       payload = null;
     }

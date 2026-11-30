@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveLocalDevBaseDir } from './localDevDir';
 import type { NotesRepository } from './notesRepo';
 import {
   SchoolNotFoundError,
@@ -112,7 +113,7 @@ export class LocalDevSchoolRepository implements SchoolRepository {
   private lockChain: Promise<void> = Promise.resolve();
 
   constructor(baseDir: string | undefined, resolveNotesRepo: () => NotesRepository) {
-    const resolvedBase = baseDir ?? path.resolve(process.cwd(), '.local-dev-data');
+    const resolvedBase = resolveLocalDevBaseDir(baseDir);
     this.storeFilePath = path.resolve(resolvedBase, 'school-store.json');
     this.resolveNotesRepo = resolveNotesRepo;
     this.data = this.load();

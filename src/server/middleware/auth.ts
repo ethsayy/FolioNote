@@ -109,11 +109,12 @@ function setNamedCookie(
   maxAgeSec: number,
   appUrl = ''
 ): void {
+  const safeMaxAge = Number.isFinite(maxAgeSec) ? Math.max(0, Math.floor(maxAgeSec)) : 0;
   const parts = [
     `${name}=${encodeURIComponent(value)}`,
     'Path=/',
     'HttpOnly',
-    `Max-Age=${Math.max(0, maxAgeSec)}`,
+    `Max-Age=${safeMaxAge}`,
   ];
 
   if (isHttpsRequest(req, appUrl)) {

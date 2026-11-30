@@ -31,6 +31,7 @@ export default async function handler(
       };
       res.on('finish', done);
       res.on('close', done);
+      res.on('error', done);
       cachedApp!(req as Request, res as Response);
     });
   } catch (error) {

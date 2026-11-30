@@ -45,8 +45,9 @@ import {
 
 function getClientKey(req: Request, suffix: string): string {
   const forwarded = req.headers['x-forwarded-for'];
+  const rawForwarded = Array.isArray(forwarded) ? forwarded[0] : forwarded;
   const ip =
-    (typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : '') ||
+    (typeof rawForwarded === 'string' ? rawForwarded.split(',')[0].trim() : '') ||
     req.ip ||
     'unknown';
   return `${ip}:${suffix}`;

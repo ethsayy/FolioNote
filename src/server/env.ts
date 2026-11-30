@@ -1,18 +1,50 @@
 import 'dotenv/config';
 import { z } from 'zod';
 
+function emptyToUndefined(value: unknown): unknown {
+  if (typeof value === 'string' && value.trim() === '') {
+    return undefined;
+  }
+  return value;
+}
+
+function normalizeNodeEnvInput(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned) return undefined;
+  if (cleaned === 'development' || cleaned === 'production' || cleaned === 'test') {
+    return cleaned;
+  }
+  return 'production';
+}
+
 const envSchema = z.object({
-  NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
-  PORT: z.coerce.number().int().positive().default(3000),
+  NODE_ENV: z.preprocess(
+    normalizeNodeEnvInput,
+    z.enum(['development', 'production', 'test']).default('development')
+  ),
+  PORT: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(3000)),
   APP_URL: z.string().optional().default(''),
   GEMINI_API_KEY: z.string().optional().default(''),
-  GEMINI_MODEL: z.string().min(1).default('gemini-3.1-flash-lite'),
+  GEMINI_MODEL: z.preprocess(
+    emptyToUndefined,
+    z.string().min(1).default('gemini-3.1-flash-lite')
+  ),
   SUPABASE_URL: z.string().optional().default(''),
   SUPABASE_ANON_KEY: z.string().optional().default(''),
   SUPABASE_SERVICE_ROLE_KEY: z.string().optional().default(''),
-  DAILY_NOTE_QUOTA: z.coerce.number().int().min(1).max(100).default(6),
-  DAILY_QUIZ_QUOTA: z.coerce.number().int().min(1).max(200).default(20),
-  SESSION_TTL_DAYS: z.coerce.number().int().min(1).max(60).default(14),
+  DAILY_NOTE_QUOTA: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1).max(100).default(6)
+  ),
+  DAILY_QUIZ_QUOTA: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1).max(200).default(20)
+  ),
+  SESSION_TTL_DAYS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1).max(60).default(14)
+  ),
   ADMIN_USERNAME: z.string().optional().default('admin'),
   ADMIN_PASSWORD: z.string().optional().default(''),
   ALLOW_LOCAL_DEV_STORE: z.string().optional().default('false'),

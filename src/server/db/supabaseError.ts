@@ -18,12 +18,16 @@ export function classifySupabaseError(
 
   if (
     code === '42P01' ||
+    code === '42703' ||
     code === 'PGRST205' ||
+    code === 'PGRST204' ||
     code === 'PGRST202' ||
-    /Could not find the (table|function)|relation .* does not exist|schema cache/i.test(combined)
+    /Could not find the (table|function|column)|relation .* does not exist|column .* does not exist|schema cache/i.test(
+      combined
+    )
   ) {
     return new DatabaseConfigurationError(
-      'Database tables or RPC functions are missing in Supabase. Run supabase/migrations/0001_initial_schema.sql through 0006_school_canvas.sql in your Supabase SQL Editor.',
+      'Database tables, columns, or RPC functions are missing in Supabase. Run supabase/migrations/0001_initial_schema.sql through 0006_school_canvas.sql in your Supabase SQL Editor.',
       503
     );
   }
@@ -56,6 +60,17 @@ export function classifySupabaseError(
   ) {
     return new DatabaseConfigurationError(
       'Supabase URL is invalid or unreachable. Set SUPABASE_URL to your Project URL (https://<project-ref>.supabase.co).',
+      503
+    );
+  }
+
+  if (
+    /ETIMEDOUT|ECONNRESET|EAI_AGAIN|EPIPE|UND_ERR_|AbortError|TimeoutError|Unexpected token '<'|not valid JSON|\b(502|503|504|520|521|522|523|524|540)\b|Bad Gateway|Gateway Timeout|Project .* paused/i.test(
+      combined
+    )
+  ) {
+    return new DatabaseConfigurationError(
+      'Unable to reach Supabase right now. Check that your Supabase project is active (not paused) and try again in a moment.',
       503
     );
   }
