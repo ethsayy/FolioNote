@@ -698,6 +698,17 @@ export function NoteDetailPage() {
     }
   };
 
+  const quizAvailableNotes = useMemo(
+    () =>
+      note ? [{ id: note.id, title: note.title, groupName: note.groupName }] : [],
+    [note]
+  );
+
+  const quizInitialNoteIds = useMemo(
+    () => (note ? [note.id] : []),
+    [note]
+  );
+
   if (loading) {
     return (
       <div className="space-y-6">
@@ -1265,8 +1276,8 @@ export function NoteDetailPage() {
       <QuizConfigDialog
         open={quizDialogOpen}
         onClose={() => setQuizDialogOpen(false)}
-        availableNotes={[{ id: note.id, title: note.title, groupName: note.groupName }]}
-        initialNoteIds={[note.id]}
+        availableNotes={quizAvailableNotes}
+        initialNoteIds={quizInitialNoteIds}
       />
     </div>
   );

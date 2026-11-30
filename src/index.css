@@ -312,3 +312,98 @@
 .note-default-typography .ProseMirror pre {
   font-family: var(--font-mono);
 }
+
+/* Flowing liquid water progress bar animations */
+@keyframes liquid-wave-slide {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+@keyframes liquid-wave-slide-reverse {
+  0% {
+    transform: translate3d(-50%, 1px, 0);
+  }
+  100% {
+    transform: translate3d(0, -1px, 0);
+  }
+}
+
+@keyframes liquid-shimmer-sweep {
+  0% {
+    transform: translate3d(-120%, 0, 0);
+  }
+  100% {
+    transform: translate3d(260%, 0, 0);
+  }
+}
+
+@keyframes liquid-bubble-rise {
+  0% {
+    transform: translate3d(0, 8px, 0) scale(0.7);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.7;
+  }
+  100% {
+    transform: translate3d(4px, -22px, 0) scale(1.1);
+    opacity: 0;
+  }
+}
+
+.liquid-wave-front {
+  animation: liquid-wave-slide 3.2s linear infinite;
+  will-change: transform;
+}
+
+.liquid-wave-back {
+  animation: liquid-wave-slide-reverse 4.6s linear infinite;
+  will-change: transform;
+}
+
+.liquid-shimmer {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.45) 50%,
+    transparent 100%
+  );
+  animation: liquid-shimmer-sweep 2.8s ease-in-out infinite;
+  will-change: transform;
+}
+
+.liquid-bubble {
+  position: absolute;
+  bottom: 4px;
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.55);
+  animation: liquid-bubble-rise 2.4s ease-in infinite;
+}
+
+.liquid-bubble--1 {
+  left: 24%;
+  width: 5px;
+  height: 5px;
+  animation-delay: 0s;
+}
+
+.liquid-bubble--2 {
+  left: 56%;
+  width: 4px;
+  height: 4px;
+  animation-duration: 2.9s;
+  animation-delay: 0.8s;
+}
+
+.liquid-bubble--3 {
+  left: 80%;
+  width: 6px;
+  height: 6px;
+  animation-duration: 2.1s;
+  animation-delay: 1.4s;
+}
+
