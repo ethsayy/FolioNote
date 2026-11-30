@@ -3177,6 +3177,7 @@ var ALLOWED_NODE_TYPES = /* @__PURE__ */ new Set([
   "orderedList",
   "listItem",
   "blockquote",
+  "codeBlock",
   "hardBreak",
   "horizontalRule",
   "image",
@@ -3186,7 +3187,7 @@ var ALLOWED_NODE_TYPES = /* @__PURE__ */ new Set([
   "tableCell",
   "text"
 ]);
-var ALLOWED_MARK_TYPES = /* @__PURE__ */ new Set(["bold", "italic", "underline"]);
+var ALLOWED_MARK_TYPES = /* @__PURE__ */ new Set(["bold", "italic", "underline", "code"]);
 var ALLOWED_ALIGNMENTS = /* @__PURE__ */ new Set(["left", "center", "right", "justify"]);
 var MAX_TREE_DEPTH = 14;
 var MAX_NODE_COUNT = 8e3;
@@ -3225,6 +3226,13 @@ function sanitizeAttrs(nodeType, rawAttrs) {
     const start = Number(attrs.start);
     if (Number.isInteger(start) && start >= 1 && start <= 9999) {
       clean.start = start;
+    }
+  } else if (nodeType === "codeBlock") {
+    if (typeof attrs.language === "string") {
+      const lang = attrs.language.trim().toLowerCase().replace(/[^a-z0-9_+-]/g, "").slice(0, 32);
+      if (lang) {
+        clean.language = lang;
+      }
     }
   } else if (nodeType === "image") {
     if (isAllowedNoteImageUrl(attrs.src)) {
@@ -7457,12 +7465,14 @@ function tiptapInlineToRuns(nodes) {
     const bold = marks.some((m) => m.type === "bold");
     const italic = marks.some((m) => m.type === "italic");
     const underline = marks.some((m) => m.type === "underline");
+    const code = marks.some((m) => m.type === "code");
     return new TextRun({
       text,
       bold,
       italics: italic,
       underline: underline ? {} : void 0,
-      size: 22
+      font: code ? "Courier New" : void 0,
+      size: code ? 20 : 22
     });
   });
 }
@@ -7706,6 +7716,30 @@ async function tiptapDocToDocxChildren(doc) {
             })
           );
         }
+        break;
+      }
+      case "codeBlock": {
+        const rawText = (Array.isArray(node.content) ? node.content : []).map((c) => typeof c.text === "string" ? c.text : "").join("");
+        const lines = rawText.split(/\r?\n/);
+        lines.forEach((line, lineIdx) => {
+          children.push(
+            new Paragraph({
+              children: [
+                new TextRun({
+                  text: line || " ",
+                  font: "Courier New",
+                  size: 19
+                })
+              ],
+              indent: { left: 240, right: 240 },
+              shading: { fill: "F3EDE4", type: ShadingType.CLEAR, color: "auto" },
+              spacing: {
+                before: lineIdx === 0 ? 100 : 0,
+                after: lineIdx === lines.length - 1 ? 140 : 20
+              }
+            })
+          );
+        });
         break;
       }
       case "horizontalRule":

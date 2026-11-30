@@ -19,6 +19,7 @@ import {
   AlignLeft,
   AlignRight,
   Bold,
+  Code,
   Heading1,
   Heading2,
   Heading3,
@@ -29,6 +30,7 @@ import {
   Pilcrow,
   Quote,
   Redo2,
+  SquareCode,
   Table2,
   Trash2,
   Underline as UnderlineIcon,
@@ -156,8 +158,6 @@ export function TiptapNoteEditor({
     extensions: [
       StarterKit.configure({
         heading: { levels: [1, 2, 3] },
-        code: false,
-        codeBlock: false,
         strike: false,
       }),
       TextAlign.configure({
@@ -281,6 +281,14 @@ export function TiptapNoteEditor({
         >
           <UnderlineIcon className="h-3.5 w-3.5" aria-hidden="true" />
         </ToolbarButton>
+        <ToolbarButton
+          label="Inline code"
+          active={editor.isActive('code')}
+          disabled={disabled}
+          onClick={() => editor.chain().focus().toggleCode().run()}
+        >
+          <Code className="h-3.5 w-3.5" aria-hidden="true" />
+        </ToolbarButton>
 
         <span className="mx-1 h-4 w-px bg-[var(--border-hairline)]" aria-hidden="true" />
 
@@ -308,6 +316,14 @@ export function TiptapNoteEditor({
           onClick={() => editor.chain().focus().toggleBlockquote().run()}
         >
           <Quote className="h-3.5 w-3.5" aria-hidden="true" />
+        </ToolbarButton>
+        <ToolbarButton
+          label="Code block"
+          active={editor.isActive('codeBlock')}
+          disabled={disabled}
+          onClick={() => editor.chain().focus().toggleCodeBlock().run()}
+        >
+          <SquareCode className="h-3.5 w-3.5" aria-hidden="true" />
         </ToolbarButton>
         <ToolbarButton
           label="Divider line"

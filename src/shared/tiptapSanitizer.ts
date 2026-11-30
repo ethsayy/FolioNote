@@ -35,6 +35,7 @@ const ALLOWED_NODE_TYPES = new Set([
   'orderedList',
   'listItem',
   'blockquote',
+  'codeBlock',
   'hardBreak',
   'horizontalRule',
   'image',
@@ -45,7 +46,7 @@ const ALLOWED_NODE_TYPES = new Set([
   'text',
 ]);
 
-const ALLOWED_MARK_TYPES = new Set<TiptapMark['type']>(['bold', 'italic', 'underline']);
+const ALLOWED_MARK_TYPES = new Set<TiptapMark['type']>(['bold', 'italic', 'underline', 'code']);
 const ALLOWED_ALIGNMENTS = new Set(['left', 'center', 'right', 'justify']);
 
 const MAX_TREE_DEPTH = 14;
@@ -97,6 +98,13 @@ function sanitizeAttrs(
     const start = Number(attrs.start);
     if (Number.isInteger(start) && start >= 1 && start <= 9999) {
       clean.start = start;
+    }
+  } else if (nodeType === 'codeBlock') {
+    if (typeof attrs.language === 'string') {
+      const lang = attrs.language.trim().toLowerCase().replace(/[^a-z0-9_+-]/g, '').slice(0, 32);
+      if (lang) {
+        clean.language = lang;
+      }
     }
   } else if (nodeType === 'image') {
     if (isAllowedNoteImageUrl(attrs.src)) {

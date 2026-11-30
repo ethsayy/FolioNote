@@ -182,3 +182,54 @@
   height: 0;
 }
 
+.tiptap-editor .ProseMirror code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  border-radius: 0.35rem;
+  padding: 0.1rem 0.35rem;
+}
+
+.tiptap-editor .ProseMirror pre {
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  line-height: 1.6;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  border-radius: 0.75rem;
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+  color: var(--text-primary);
+}
+
+.tiptap-editor .ProseMirror pre code {
+  background: none;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  font-size: inherit;
+}
+
+@keyframes typewriter-caret-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0.15;
+  }
+}
+
+.typewriter-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 1px;
+  vertical-align: -0.14em;
+  border-radius: 1px;
+  background-color: var(--accent-primary);
+}
+
+.typewriter-caret--active {
+  animation: typewriter-caret-blink 0.9s steps(1, end) infinite;
+}

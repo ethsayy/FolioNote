@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -8,6 +8,8 @@ import {
   Download,
   FileText,
   Loader2,
+  Pencil,
+  Play,
   RefreshCw,
   Save,
   SlidersHorizontal,
@@ -21,11 +23,22 @@ import type {
   TiptapDoc,
 } from '../shared/schemas';
 import { QuizConfigDialog } from '../components/QuizConfigDialog';
+import { TiptapJsonViewer } from '../components/TiptapJsonViewer';
 import { TiptapNoteEditor } from '../components/TiptapNoteEditor';
+import { TypewriterPlaybackBar } from '../components/TypewriterPlaybackBar';
 import { Button } from '../components/ui/Button';
 import { Card, CardDescription, CardTitle } from '../components/ui/Card';
 import { Dialog } from '../components/ui/Dialog';
 import { CardSkeleton } from '../components/ui/Skeleton';
+import { TypewriterSoundEngine } from '../utils/keyboardSound';
+import {
+  BASE_CHARS_PER_SECOND,
+  STEP_SECONDS,
+  countDocCharacters,
+  getCharacterAtOffset,
+  sliceTiptapDoc,
+  stepCharactersBySeconds,
+} from '../utils/typewriterPlayback';
 
 type SaveStatus = 'saved' | 'unsaved' | 'saving' | 'error' | 'conflict';
 
@@ -63,11 +76,38 @@ export function NoteDetailPage() {
   const [quizDialogOpen, setQuizDialogOpen] = useState(false);
   const [noteQuizzes, setNoteQuizzes] = useState<QuizSummaryRecord[]>([]);
 
+  // Typewriter / Live Playback state
+  const [playbackMode, setPlaybackMode] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [visibleChars, setVisibleChars] = useState(0);
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
+  const [soundVolume, setSoundVolume] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('folionote_typewriter_volume');
+      if (saved !== null) {
+        const parsed = Number(saved);
+        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 100) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return 50;
+  });
+
   const draftRef = useRef<NoteDraft | null>(null);
   const revisionRef = useRef<number>(1);
   const isSavingRef = useRef(false);
   const queuedSaveRef = useRef(false);
   const autosaveTimerRef = useRef<number | null>(null);
+  const playbackModeRef = useRef(false);
+  const visibleCharsFloatRef = useRef(0);
+  const speedRef = useRef(1);
+  const lastNonZeroVolumeRef = useRef(50);
+  const soundEngineRef = useRef<TypewriterSoundEngine | null>(null);
+  const cursorRef = useRef<HTMLSpanElement | null>(null);
+  const lastAutoScrollMsRef = useRef(0);
 
   const clearAutosaveTimer = () => {
     if (autosaveTimerRef.current !== null) {
@@ -80,6 +120,10 @@ export function NoteDetailPage() {
     if (!noteId) return;
     let active = true;
     clearAutosaveTimer();
+    setPlaybackMode(false);
+    setIsPlaying(false);
+    setVisibleChars(0);
+    visibleCharsFloatRef.current = 0;
     setLoading(true);
     setLoadError(null);
     setConflictNote(null);
@@ -213,6 +257,9 @@ export function NoteDetailPage() {
 
   const scheduleAutosave = useCallback(
     (nextDraft: NoteDraft) => {
+      if (playbackModeRef.current) {
+        return;
+      }
       draftRef.current = nextDraft;
       setSaveStatus((prev) => (prev === 'saving' ? prev : 'unsaved'));
       setSaveError(null);
@@ -233,7 +280,9 @@ export function NoteDetailPage() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        void performSave();
+        if (!playbackModeRef.current) {
+          void performSave();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -241,6 +290,7 @@ export function NoteDetailPage() {
   }, [performSave]);
 
   const handleTitleChange = (nextTitle: string) => {
+    if (playbackModeRef.current) return;
     setTitle(nextTitle);
     if (!draftRef.current) return;
     scheduleAutosave({
@@ -250,6 +300,7 @@ export function NoteDetailPage() {
   };
 
   const handleGroupChange = (nextGroupValue: string) => {
+    if (playbackModeRef.current) return;
     const nextGroupId = nextGroupValue ? nextGroupValue : null;
     setGroupId(nextGroupId);
     if (!draftRef.current) return;
@@ -261,6 +312,7 @@ export function NoteDetailPage() {
 
   const handleEditorChange = useCallback(
     (nextDoc: TiptapDoc) => {
+      if (playbackModeRef.current) return;
       setEditorJson(nextDoc);
       if (!draftRef.current) return;
       scheduleAutosave({
@@ -270,6 +322,234 @@ export function NoteDetailPage() {
     },
     [scheduleAutosave]
   );
+
+  // Sync typewriter refs and Web Audio sound engine
+  useEffect(() => {
+    playbackModeRef.current = playbackMode;
+  }, [playbackMode]);
+
+  useEffect(() => {
+    speedRef.current = playbackSpeed;
+  }, [playbackSpeed]);
+
+  useEffect(() => {
+    if (soundVolume > 0) {
+      lastNonZeroVolumeRef.current = soundVolume;
+    }
+    soundEngineRef.current?.setVolume(soundVolume);
+    try {
+      localStorage.setItem('folionote_typewriter_volume', String(soundVolume));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [soundVolume]);
+
+  useEffect(() => {
+    const engine = new TypewriterSoundEngine();
+    engine.setVolume(soundVolume);
+    soundEngineRef.current = engine;
+    return () => {
+      engine.dispose();
+      soundEngineRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const totalPlaybackChars = useMemo(() => countDocCharacters(editorJson), [editorJson]);
+
+  const slicedPlayback = useMemo(() => {
+    if (!playbackMode || !editorJson) return null;
+    return sliceTiptapDoc(editorJson, visibleChars);
+  }, [playbackMode, editorJson, visibleChars]);
+
+  const enterPlaybackMode = useCallback(() => {
+    if (!editorJson) return;
+    if (autosaveTimerRef.current !== null && !conflictNote) {
+      void performSave();
+    }
+    playbackModeRef.current = true;
+    setPlaybackMode(true);
+    setIsPlaying(false);
+    visibleCharsFloatRef.current = 0;
+    setVisibleChars(0);
+  }, [editorJson, conflictNote, performSave]);
+
+  const exitPlaybackMode = useCallback(() => {
+    playbackModeRef.current = false;
+    setIsPlaying(false);
+    setPlaybackMode(false);
+  }, []);
+
+  const handleTogglePlay = useCallback(() => {
+    if (totalPlaybackChars === 0) return;
+    soundEngineRef.current?.unlock();
+    setIsPlaying((prev) => {
+      if (prev) return false;
+      if (visibleCharsFloatRef.current >= totalPlaybackChars) {
+        visibleCharsFloatRef.current = 0;
+        setVisibleChars(0);
+      }
+      return true;
+    });
+  }, [totalPlaybackChars]);
+
+  const handleResetPlayback = useCallback(() => {
+    setIsPlaying(false);
+    visibleCharsFloatRef.current = 0;
+    setVisibleChars(0);
+  }, []);
+
+  const handleRewind3s = useCallback(() => {
+    const next = stepCharactersBySeconds(
+      visibleCharsFloatRef.current,
+      totalPlaybackChars,
+      -STEP_SECONDS,
+      speedRef.current
+    );
+    visibleCharsFloatRef.current = next;
+    setVisibleChars(next);
+  }, [totalPlaybackChars]);
+
+  const handleForward3s = useCallback(() => {
+    const next = stepCharactersBySeconds(
+      visibleCharsFloatRef.current,
+      totalPlaybackChars,
+      STEP_SECONDS,
+      speedRef.current
+    );
+    visibleCharsFloatRef.current = next;
+    setVisibleChars(next);
+    if (next >= totalPlaybackChars) {
+      setIsPlaying(false);
+    }
+  }, [totalPlaybackChars]);
+
+  const handleSeekPlayback = useCallback(
+    (nextChars: number) => {
+      const clamped = Math.max(0, Math.min(totalPlaybackChars, Math.floor(nextChars)));
+      visibleCharsFloatRef.current = clamped;
+      setVisibleChars(clamped);
+      if (clamped >= totalPlaybackChars) {
+        setIsPlaying(false);
+      }
+    },
+    [totalPlaybackChars]
+  );
+
+  const handleToggleMute = useCallback(() => {
+    setSoundVolume((prev) => (prev === 0 ? lastNonZeroVolumeRef.current || 50 : 0));
+  }, []);
+
+  // Typewriter animation loop
+  useEffect(() => {
+    if (!playbackMode || !isPlaying || !editorJson || totalPlaybackChars === 0) {
+      return;
+    }
+
+    let rafId = 0;
+    let lastTimestamp: number | null = null;
+
+    const tick = (timestamp: number) => {
+      if (lastTimestamp === null) {
+        lastTimestamp = timestamp;
+      }
+      const deltaSeconds = Math.min(0.1, Math.max(0, (timestamp - lastTimestamp) / 1000));
+      lastTimestamp = timestamp;
+
+      const prevWhole = Math.floor(visibleCharsFloatRef.current);
+      const advance = deltaSeconds * BASE_CHARS_PER_SECOND * speedRef.current;
+      const nextFloat = Math.min(totalPlaybackChars, visibleCharsFloatRef.current + advance);
+      visibleCharsFloatRef.current = nextFloat;
+      const nextWhole = Math.floor(nextFloat);
+
+      if (nextWhole > prevWhole) {
+        setVisibleChars(nextWhole);
+        const charInfo = getCharacterAtOffset(editorJson, nextWhole - 1);
+        soundEngineRef.current?.playKeyClick(charInfo?.char, charInfo?.blockType);
+      }
+
+      if (nextWhole >= totalPlaybackChars) {
+        setIsPlaying(false);
+        return;
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [playbackMode, isPlaying, editorJson, totalPlaybackChars]);
+
+  // Keep active typing cursor visible when playing long notes
+  useEffect(() => {
+    if (!playbackMode || !isPlaying) return;
+    const now = performance.now();
+    if (now - lastAutoScrollMsRef.current < 260) return;
+    const el = cursorRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom > window.innerHeight - 90 || rect.top < 90) {
+      lastAutoScrollMsRef.current = now;
+      el.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+    }
+  }, [playbackMode, isPlaying, visibleChars]);
+
+  // Keyboard shortcuts for Typewriter Playback mode
+  useEffect(() => {
+    if (!playbackMode || deleteDialogOpen || quizDialogOpen) return;
+
+    const onPlaybackKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+          return;
+        }
+        if (tag === 'INPUT') {
+          const inputType = (target as HTMLInputElement).type;
+          if (inputType !== 'range') return;
+        }
+      }
+
+      if (e.code === 'Space' || e.key === ' ') {
+        if (target && (target.tagName === 'BUTTON' || target.tagName === 'A')) {
+          return;
+        }
+        e.preventDefault();
+        handleTogglePlay();
+        return;
+      }
+
+      if (target?.tagName === 'INPUT') {
+        return;
+      }
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleRewind3s();
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleForward3s();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        handleResetPlayback();
+      }
+    };
+
+    window.addEventListener('keydown', onPlaybackKeyDown);
+    return () => window.removeEventListener('keydown', onPlaybackKeyDown);
+  }, [
+    playbackMode,
+    deleteDialogOpen,
+    quizDialogOpen,
+    handleTogglePlay,
+    handleRewind3s,
+    handleForward3s,
+    handleResetPlayback,
+  ]);
 
   const handleLoadServerRevision = () => {
     if (!conflictNote) return;
@@ -456,8 +736,10 @@ export function NoteDetailPage() {
                   e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`;
                   handleTitleChange(e.target.value.replace(/\r?\n/g, ' '));
                 }}
+                readOnly={playbackMode}
+                disabled={playbackMode}
                 placeholder="Study note title"
-                className="w-full resize-none overflow-hidden rounded-lg border border-transparent bg-transparent px-1 py-0.5 font-[var(--font-display)] text-xl font-bold leading-snug tracking-tight text-[var(--text-primary)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:px-2.5 focus:outline-none sm:text-3xl"
+                className="w-full resize-none overflow-hidden rounded-lg border border-transparent bg-transparent px-1 py-0.5 font-[var(--font-display)] text-xl font-bold leading-snug tracking-tight text-[var(--text-primary)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:px-2.5 focus:outline-none disabled:hover:border-transparent sm:text-3xl"
               />
             </div>
 
@@ -467,8 +749,9 @@ export function NoteDetailPage() {
                 <select
                   aria-label="Note study group"
                   value={groupId ?? ''}
+                  disabled={playbackMode}
                   onChange={(e) => handleGroupChange(e.target.value)}
-                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none disabled:opacity-70"
                 >
                   <option value="">Ungrouped</option>
                   {groups.map((grp) => (
@@ -497,6 +780,8 @@ export function NoteDetailPage() {
             <Button
               variant="secondary"
               loading={saveStatus === 'saving'}
+              disabled={playbackMode}
+              title={playbackMode ? 'Switch back to Edit note to save changes' : 'Save note (Ctrl/Cmd+S)'}
               onClick={() => void performSave()}
             >
               <Save className="h-4 w-4" aria-hidden="true" />
@@ -614,14 +899,102 @@ export function NoteDetailPage() {
         </p>
       ) : null}
 
-      {/* Main Editor + Sidebar */}
+      {/* Note Mode Switcher + Playback Bar */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div
+            role="tablist"
+            aria-label="Study note view mode"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!playbackMode}
+              onClick={exitPlaybackMode}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] ${
+                !playbackMode
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs font-semibold'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Edit note</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={playbackMode}
+              onClick={enterPlaybackMode}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] ${
+                playbackMode
+                  ? 'bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs font-semibold'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Typewriter playback</span>
+            </button>
+          </div>
+
+          {playbackMode ? (
+            <p className="text-xs text-[var(--text-secondary)]">
+              Read-only playback · Autosave paused
+            </p>
+          ) : null}
+        </div>
+
+        {playbackMode && slicedPlayback ? (
+          <TypewriterPlaybackBar
+            isPlaying={isPlaying}
+            visibleChars={slicedPlayback.visibleChars}
+            totalChars={slicedPlayback.totalChars}
+            progressPercent={slicedPlayback.progressPercent}
+            speedMultiplier={playbackSpeed}
+            soundVolume={soundVolume}
+            onTogglePlay={handleTogglePlay}
+            onReset={handleResetPlayback}
+            onRewind3s={handleRewind3s}
+            onForward3s={handleForward3s}
+            onSeek={handleSeekPlayback}
+            onSpeedChange={setPlaybackSpeed}
+            onVolumeChange={setSoundVolume}
+            onToggleMute={handleToggleMute}
+          />
+        ) : null}
+      </section>
+
+      {/* Main Editor or Typewriter Reading View + Sidebar */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div className="lg:col-span-8">
-          <TiptapNoteEditor
-            initialDoc={editorJson}
-            syncVersion={editorSyncVersion}
-            onChange={handleEditorChange}
-          />
+          {playbackMode && slicedPlayback ? (
+            <div
+              aria-label="Typewriter reading view"
+              data-testid="typewriter-reading-view"
+              className="min-h-[26rem] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-5 py-6 sm:px-8"
+            >
+              <TiptapJsonViewer
+                doc={slicedPlayback.doc}
+                cursorRef={cursorRef}
+                cursorMode={
+                  slicedPlayback.totalChars > 0 &&
+                  slicedPlayback.visibleChars >= slicedPlayback.totalChars
+                    ? 'complete'
+                    : isPlaying
+                      ? 'active'
+                      : slicedPlayback.visibleChars === 0
+                        ? 'idle'
+                        : 'paused'
+                }
+              />
+            </div>
+          ) : (
+            <TiptapNoteEditor
+              initialDoc={editorJson}
+              syncVersion={editorSyncVersion}
+              onChange={handleEditorChange}
+            />
+          )}
         </div>
 
         <aside className="space-y-6 lg:col-span-4">

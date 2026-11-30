@@ -325,7 +325,7 @@ export const createGroupSchema = z.object({
 export const updateGroupSchema = createGroupSchema;
 
 export interface TiptapMark {
-  type: 'bold' | 'italic' | 'underline';
+  type: 'bold' | 'italic' | 'underline' | 'code';
 }
 
 export interface TiptapNode {

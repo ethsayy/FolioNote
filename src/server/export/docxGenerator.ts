@@ -63,12 +63,14 @@ function tiptapInlineToRuns(nodes: TiptapNode[] | undefined): TextRun[] {
     const bold = marks.some((m) => m.type === 'bold');
     const italic = marks.some((m) => m.type === 'italic');
     const underline = marks.some((m) => m.type === 'underline');
+    const code = marks.some((m) => m.type === 'code');
     return new TextRun({
       text,
       bold,
       italics: italic,
       underline: underline ? {} : undefined,
-      size: 22,
+      font: code ? 'Courier New' : undefined,
+      size: code ? 20 : 22,
     });
   });
 }
@@ -381,6 +383,33 @@ async function tiptapDocToDocxChildren(doc: TiptapDoc): Promise<Array<Paragraph 
             })
           );
         }
+        break;
+      }
+
+      case 'codeBlock': {
+        const rawText = (Array.isArray(node.content) ? node.content : [])
+          .map((c) => (typeof c.text === 'string' ? c.text : ''))
+          .join('');
+        const lines = rawText.split(/\r?\n/);
+        lines.forEach((line, lineIdx) => {
+          children.push(
+            new Paragraph({
+              children: [
+                new TextRun({
+                  text: line || ' ',
+                  font: 'Courier New',
+                  size: 19,
+                }),
+              ],
+              indent: { left: 240, right: 240 },
+              shading: { fill: 'F3EDE4', type: ShadingType.CLEAR, color: 'auto' },
+              spacing: {
+                before: lineIdx === 0 ? 100 : 0,
+                after: lineIdx === lines.length - 1 ? 140 : 20,
+              },
+            })
+          );
+        });
         break;
       }
 
