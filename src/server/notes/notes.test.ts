@@ -167,10 +167,19 @@ test('generateDocxBufferFromNote creates a valid DOCX archive with document XML'
 
   const zip = await JSZip.loadAsync(buffer);
   const docXml = await zip.file('word/document.xml')?.async('string');
+  const stylesXml = await zip.file('word/styles.xml')?.async('string');
   assert.ok(docXml);
   assert.match(docXml, /Cellular Respiration Overview/);
   assert.match(docXml, /Glycolysis/);
   assert.match(docXml, /bio-slides\.pptx/);
+  // Default Study Notes strict typography: Century Gothic + 14pt (28) headers + 12pt (24) terms + 11pt (22) descriptions
+  assert.match(docXml, /Century Gothic/);
+  assert.match(docXml, /w:sz w:val="28"/);
+  assert.match(docXml, /w:sz w:val="24"/);
+  assert.match(docXml, /w:sz w:val="22"/);
+  if (stylesXml) {
+    assert.match(stylesXml, /Century Gothic/);
+  }
   assert.equal(sanitizeDocxFilename('Bio: Cell/Notes?'), 'Bio-Cell-Notes.docx');
 });
 

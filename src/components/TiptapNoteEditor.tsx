@@ -112,6 +112,7 @@ interface TiptapNoteEditorProps {
   syncVersion: number;
   onChange: (doc: TiptapDoc) => void;
   disabled?: boolean;
+  useDefaultFormatting?: boolean;
 }
 
 interface ToolbarButtonProps {
@@ -153,6 +154,7 @@ export function TiptapNoteEditor({
   syncVersion,
   onChange,
   disabled = false,
+  useDefaultFormatting = true,
 }: TiptapNoteEditorProps) {
   const editor = useEditor({
     extensions: [
@@ -448,7 +450,11 @@ export function TiptapNoteEditor({
       </div>
 
       {/* Editable Canvas */}
-      <div className="tiptap-editor px-5 py-6 sm:px-8">
+      <div
+        className={`tiptap-editor px-5 py-6 sm:px-8 ${
+          useDefaultFormatting ? 'note-default-typography' : ''
+        }`}
+      >
         <EditorContent editor={editor} />
       </div>
     </div>

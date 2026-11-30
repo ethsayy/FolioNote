@@ -2192,18 +2192,20 @@ async function fetchAllowlistedDocx(docId) {
     detail: "Exceeded maximum redirect hops while retrieving reference document."
   };
 }
+var DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE = "Strictly use Century Gothic font: 14pt for headers, 12pt for terms, and 11pt for descriptions";
 function createPendingBuiltinProfileJson(detailNote) {
   return {
     name: "Default Study Notes",
     headingHierarchy: ["Title", "Main Topic", "Subtopic"],
     organization: detailNote,
-    definitions: "Unverified \u2014 awaiting complete reference analysis",
+    definitions: "Key terms at 12pt bold followed by 11pt descriptions in Century Gothic",
     lists: ["bulleted"],
     examples: true,
     tables: "Unverified \u2014 awaiting complete reference analysis",
     summarySection: true,
     tone: "clear, student-friendly, academically accurate",
     formattingRules: [
+      DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE,
       "Do not fabricate formatting traits from unanalyzed documents",
       "Inspect or run built-in reference import when online and GEMINI_API_KEY is configured"
     ]
@@ -2299,6 +2301,15 @@ async function runBuiltinReferenceImport() {
       includeSummary: true,
       referenceNote: scopeNote
     });
+    const enrichedProfile = {
+      ...aiProfile,
+      formattingRules: [
+        DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE,
+        ...aiProfile.formattingRules.filter(
+          (r) => r !== DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE
+        )
+      ].slice(0, 15)
+    };
     return {
       statuses,
       importedCount,
@@ -2306,7 +2317,7 @@ async function runBuiltinReferenceImport() {
       failedParseCount,
       geminiAnalyzed: true,
       analysisMessage: scopeNote,
-      profileJson: aiProfile
+      profileJson: enrichedProfile
     };
   } catch (error) {
     const totalHeadings = importedSamples.reduce((sum, s) => sum + s.headings, 0);
@@ -7243,6 +7254,7 @@ function buildSystemInstruction(input) {
     "Do not invent external facts, claims, or examples that are not supported by the source material. If part of the source is unclear or incomplete, mark it with a short callout for student review.",
     input.includeImages ? 'STRICT TOPIC IMAGES RULE: You may optionally add imageQuery (1-4 word encyclopedia noun) and imageCaption on up to 3 sections ONLY when seeing what a concrete physical item, organism, anatomical structure, apparatus, historical artifact, or landmark looks like directly clarifies that section (for example: "Erlenmeyer flask", "Mitochondrion", "Parthenon"). STRICTLY OMIT imageQuery for abstract concepts, equations, code, grammar, or when unnecessary. Never invent image URLs.' : "Do NOT include or describe generated images, diagrams, or image placeholders.",
     "Include accurate sourceRefs on each section using the exact fileName and page or slide numbers from the [Source: ...] markers when available.",
+    input.formattingProfile.name === "Default Study Notes" ? "DEFAULT TYPOGRAPHY STRUCTURE RULE: Use structured definition blocks (term + explanation) for key concepts so terms render distinctly at 12pt and descriptions at 11pt under 14pt section headers in Century Gothic." : "",
     input.translateToEnglish ? `BILINGUAL TRANSLATION RULE: ${BILINGUAL_TRANSLATION_RULE}` : "",
     "Return ONLY valid JSON matching the requested schema."
   ];
@@ -7452,9 +7464,30 @@ function mapTiptapAlignment(rawAlign) {
       return void 0;
   }
 }
-function tiptapInlineToRuns(nodes) {
+var DEFAULT_DOCX_TYPOGRAPHY = {
+  fontFamily: "Century Gothic",
+  descriptionSize: 22,
+  // 11pt
+  termSize: 24,
+  // 12pt
+  headerSize: 28
+  // 14pt
+};
+var CUSTOM_DOCX_TYPOGRAPHY = {
+  fontFamily: void 0,
+  descriptionSize: 22,
+  termSize: 22,
+  headerSize: 28
+};
+function tiptapInlineToRuns(nodes, typography, context = "default") {
   if (!Array.isArray(nodes) || nodes.length === 0) {
-    return [new TextRun("")];
+    return [
+      new TextRun({
+        text: "",
+        font: typography.fontFamily,
+        size: context === "heading" ? typography.headerSize : context === "tableHeader" ? typography.termSize : typography.descriptionSize
+      })
+    ];
   }
   return nodes.map((node) => {
     if (node.type === "hardBreak") {
@@ -7466,17 +7499,18 @@ function tiptapInlineToRuns(nodes) {
     const italic = marks.some((m) => m.type === "italic");
     const underline = marks.some((m) => m.type === "underline");
     const code = marks.some((m) => m.type === "code");
+    const effectiveSize = code ? 20 : context === "heading" ? typography.headerSize : context === "tableHeader" || bold ? typography.termSize : typography.descriptionSize;
     return new TextRun({
       text,
-      bold,
+      bold: context === "heading" || context === "tableHeader" ? true : bold,
       italics: italic,
       underline: underline ? {} : void 0,
-      font: code ? "Courier New" : void 0,
-      size: code ? 20 : 22
+      font: code ? "Courier New" : typography.fontFamily,
+      size: effectiveSize
     });
   });
 }
-function tiptapListToParagraphs(listNode, ordered) {
+function tiptapListToParagraphs(listNode, ordered, typography) {
   const items = Array.isArray(listNode.content) ? listNode.content : [];
   const paragraphs = [];
   items.forEach((item, idx) => {
@@ -7484,13 +7518,21 @@ function tiptapListToParagraphs(listNode, ordered) {
     const itemParagraphs = itemChildren.filter((c) => c.type === "paragraph");
     const targetParas = itemParagraphs.length > 0 ? itemParagraphs : [{ type: "paragraph", content: [] }];
     targetParas.forEach((para, paraIdx) => {
-      const runs = tiptapInlineToRuns(para.content);
+      const runs = tiptapInlineToRuns(para.content, typography, "default");
       const alignment = mapTiptapAlignment(para.attrs?.textAlign);
       if (ordered) {
         paragraphs.push(
           new Paragraph({
             alignment,
-            children: paraIdx === 0 ? [new TextRun({ text: `${idx + 1}. `, bold: true, size: 22 }), ...runs] : runs,
+            children: paraIdx === 0 ? [
+              new TextRun({
+                text: `${idx + 1}. `,
+                bold: true,
+                font: typography.fontFamily,
+                size: typography.descriptionSize
+              }),
+              ...runs
+            ] : runs,
             indent: { left: 360 },
             spacing: { after: 100 }
           })
@@ -7510,7 +7552,7 @@ function tiptapListToParagraphs(listNode, ordered) {
   });
   return paragraphs;
 }
-function tiptapTableToDocxTable(tableNode) {
+function tiptapTableToDocxTable(tableNode, typography) {
   const rowNodes = Array.isArray(tableNode.content) ? tableNode.content : [];
   const rows = rowNodes.map((rowNode, rowIdx) => {
     const cellNodes = Array.isArray(rowNode.content) ? rowNode.content : [];
@@ -7519,7 +7561,11 @@ function tiptapTableToDocxTable(tableNode) {
       const cellParagraphs = (Array.isArray(cellNode.content) ? cellNode.content : []).map(
         (child) => new Paragraph({
           alignment: mapTiptapAlignment(child.attrs?.textAlign),
-          children: tiptapInlineToRuns(child.content),
+          children: tiptapInlineToRuns(
+            child.content,
+            typography,
+            isHeader ? "tableHeader" : "default"
+          ),
           spacing: { before: 40, after: 40 }
         })
       );
@@ -7670,7 +7716,7 @@ async function buildImageParagraphs(node) {
     return fallbackParagraph();
   }
 }
-async function tiptapDocToDocxChildren(doc) {
+async function tiptapDocToDocxChildren(doc, typography) {
   const children = [];
   const nodes = Array.isArray(doc.content) ? doc.content : [];
   for (const node of nodes) {
@@ -7682,7 +7728,7 @@ async function tiptapDocToDocxChildren(doc) {
           new Paragraph({
             heading: headingLevel,
             alignment: mapTiptapAlignment(node.attrs?.textAlign),
-            children: tiptapInlineToRuns(node.content),
+            children: tiptapInlineToRuns(node.content, typography, "heading"),
             spacing: { before: level === 1 ? 120 : 240, after: 120 }
           })
         );
@@ -7692,16 +7738,16 @@ async function tiptapDocToDocxChildren(doc) {
         children.push(
           new Paragraph({
             alignment: mapTiptapAlignment(node.attrs?.textAlign),
-            children: tiptapInlineToRuns(node.content),
+            children: tiptapInlineToRuns(node.content, typography, "default"),
             spacing: { after: 140 }
           })
         );
         break;
       case "bulletList":
-        children.push(...tiptapListToParagraphs(node, false));
+        children.push(...tiptapListToParagraphs(node, false, typography));
         break;
       case "orderedList":
-        children.push(...tiptapListToParagraphs(node, true));
+        children.push(...tiptapListToParagraphs(node, true, typography));
         break;
       case "blockquote": {
         const inner = Array.isArray(node.content) ? node.content : [];
@@ -7709,7 +7755,7 @@ async function tiptapDocToDocxChildren(doc) {
           children.push(
             new Paragraph({
               alignment: mapTiptapAlignment(p.attrs?.textAlign),
-              children: tiptapInlineToRuns(p.content),
+              children: tiptapInlineToRuns(p.content, typography, "default"),
               indent: { left: 360 },
               shading: { fill: "FAF7F2", type: ShadingType.CLEAR, color: "auto" },
               spacing: { before: 80, after: 140 }
@@ -7757,7 +7803,7 @@ async function tiptapDocToDocxChildren(doc) {
         children.push(...await buildImageParagraphs(node));
         break;
       case "table":
-        children.push(tiptapTableToDocxTable(node));
+        children.push(tiptapTableToDocxTable(node, typography));
         children.push(new Paragraph({ text: "", spacing: { after: 120 } }));
         break;
       default:
@@ -7767,6 +7813,8 @@ async function tiptapDocToDocxChildren(doc) {
   return children;
 }
 async function generateDocxBufferFromNote(input) {
+  const useDefaultStyle = !input.formattingProfileName || input.formattingProfileName === "Default Study Notes";
+  const typography = useDefaultStyle ? DEFAULT_DOCX_TYPOGRAPHY : CUSTOM_DOCX_TYPOGRAPHY;
   const children = [];
   const metaParts = [
     input.groupName ? `Group: ${input.groupName}` : null,
@@ -7781,7 +7829,8 @@ async function generateDocxBufferFromNote(input) {
           new TextRun({
             text: metaParts.join("  \xB7  "),
             color: "5C554E",
-            size: 18,
+            font: typography.fontFamily,
+            size: typography.descriptionSize,
             italics: true
           })
         ],
@@ -7789,13 +7838,20 @@ async function generateDocxBufferFromNote(input) {
       })
     );
   }
-  children.push(...await tiptapDocToDocxChildren(input.editorJson));
+  children.push(...await tiptapDocToDocxChildren(input.editorJson, typography));
   const refs = input.sourceRefs ?? [];
   if (refs.length > 0) {
     children.push(
       new Paragraph({
         heading: HeadingLevel.HEADING_2,
-        children: [new TextRun({ text: "Source References", bold: true })],
+        children: [
+          new TextRun({
+            text: "Source References",
+            bold: true,
+            font: typography.fontFamily,
+            size: typography.headerSize
+          })
+        ],
         spacing: { before: 260, after: 100 }
       })
     );
@@ -7804,7 +7860,14 @@ async function generateDocxBufferFromNote(input) {
       const line = [ref.fileName, loc, ref.sectionHeading ? `(${ref.sectionHeading})` : null].filter(Boolean).join(" \u2014 ");
       children.push(
         new Paragraph({
-          children: [new TextRun({ text: line, size: 20, color: "5C554E" })],
+          children: [
+            new TextRun({
+              text: line,
+              font: typography.fontFamily,
+              size: typography.descriptionSize,
+              color: "5C554E"
+            })
+          ],
           bullet: { level: 0 },
           spacing: { after: 60 }
         })
@@ -7814,6 +7877,25 @@ async function generateDocxBufferFromNote(input) {
   const doc = new Document({
     creator: "FolioNote",
     title: input.title,
+    styles: useDefaultStyle ? {
+      default: {
+        document: {
+          run: {
+            font: "Century Gothic",
+            size: 22
+          }
+        },
+        heading1: {
+          run: { font: "Century Gothic", size: 28, bold: true }
+        },
+        heading2: {
+          run: { font: "Century Gothic", size: 28, bold: true }
+        },
+        heading3: {
+          run: { font: "Century Gothic", size: 28, bold: true }
+        }
+      }
+    } : void 0,
     sections: [
       {
         properties: {},

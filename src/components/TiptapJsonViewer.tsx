@@ -8,6 +8,7 @@ interface TiptapJsonViewerProps {
   doc: TiptapDoc;
   cursorMode?: TypewriterCursorMode;
   cursorRef?: RefObject<HTMLSpanElement | null>;
+  useDefaultFormatting?: boolean;
 }
 
 function SafeNoteImage({
@@ -419,12 +420,17 @@ export function TiptapJsonViewer({
   doc,
   cursorMode = 'none',
   cursorRef,
+  useDefaultFormatting = true,
 }: TiptapJsonViewerProps) {
   const nodes = Array.isArray(doc?.content) ? doc.content : [];
+  const typographyClass = useDefaultFormatting ? 'note-default-typography' : '';
+
   if (nodes.length === 0) {
     if (cursorMode !== 'none' && cursorMode !== 'complete') {
       return (
-        <div className="min-h-[16rem] text-[15px] leading-relaxed text-[var(--text-secondary)]">
+        <div
+          className={`min-h-[16rem] text-[15px] leading-relaxed text-[var(--text-secondary)] ${typographyClass}`}
+        >
           <TypewriterCaret mode={cursorMode} cursorRef={cursorRef} />
           <span className="ml-2 text-sm">
             Press Play or Space to begin typing this study note…
@@ -433,14 +439,14 @@ export function TiptapJsonViewer({
       );
     }
     return (
-      <p className="text-sm text-[var(--text-secondary)]">
+      <p className={`text-sm text-[var(--text-secondary)] ${typographyClass}`}>
         This note has no body blocks yet.
       </p>
     );
   }
 
   return (
-    <article className="max-w-none">
+    <article className={`max-w-none ${typographyClass}`}>
       {nodes.map((node, idx) =>
         renderBlockNode(
           node,

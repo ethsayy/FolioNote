@@ -314,6 +314,9 @@ function buildSystemInstruction(input: {
       ? 'STRICT TOPIC IMAGES RULE: You may optionally add imageQuery (1-4 word encyclopedia noun) and imageCaption on up to 3 sections ONLY when seeing what a concrete physical item, organism, anatomical structure, apparatus, historical artifact, or landmark looks like directly clarifies that section (for example: "Erlenmeyer flask", "Mitochondrion", "Parthenon"). STRICTLY OMIT imageQuery for abstract concepts, equations, code, grammar, or when unnecessary. Never invent image URLs.'
       : 'Do NOT include or describe generated images, diagrams, or image placeholders.',
     'Include accurate sourceRefs on each section using the exact fileName and page or slide numbers from the [Source: ...] markers when available.',
+    input.formattingProfile.name === 'Default Study Notes'
+      ? 'DEFAULT TYPOGRAPHY STRUCTURE RULE: Use structured definition blocks (term + explanation) for key concepts so terms render distinctly at 12pt and descriptions at 11pt under 14pt section headers in Century Gothic.'
+      : '',
     input.translateToEnglish ? `BILINGUAL TRANSLATION RULE: ${BILINGUAL_TRANSLATION_RULE}` : '',
     'Return ONLY valid JSON matching the requested schema.',
   ];

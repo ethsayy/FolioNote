@@ -108,6 +108,10 @@ export function NoteDetailPage() {
   const soundEngineRef = useRef<TypewriterSoundEngine | null>(null);
   const cursorRef = useRef<HTMLSpanElement | null>(null);
   const lastAutoScrollMsRef = useRef(0);
+  const autoFollowRef = useRef(true);
+  const lastScrollYRef = useRef(0);
+  const programmaticScrollUntilRef = useRef(0);
+  const touchStartYRef = useRef<number | null>(null);
 
   const clearAutosaveTimer = () => {
     if (autosaveTimerRef.current !== null) {
@@ -368,6 +372,8 @@ export function NoteDetailPage() {
       void performSave();
     }
     playbackModeRef.current = true;
+    autoFollowRef.current = true;
+    lastScrollYRef.current = window.scrollY;
     setPlaybackMode(true);
     setIsPlaying(false);
     visibleCharsFloatRef.current = 0;
@@ -388,6 +394,9 @@ export function NoteDetailPage() {
       if (visibleCharsFloatRef.current >= totalPlaybackChars) {
         visibleCharsFloatRef.current = 0;
         setVisibleChars(0);
+        autoFollowRef.current = true;
+      } else if (visibleCharsFloatRef.current === 0) {
+        autoFollowRef.current = true;
       }
       return true;
     });
@@ -395,11 +404,13 @@ export function NoteDetailPage() {
 
   const handleResetPlayback = useCallback(() => {
     setIsPlaying(false);
+    autoFollowRef.current = true;
     visibleCharsFloatRef.current = 0;
     setVisibleChars(0);
   }, []);
 
   const handleRewind3s = useCallback(() => {
+    autoFollowRef.current = true;
     const next = stepCharactersBySeconds(
       visibleCharsFloatRef.current,
       totalPlaybackChars,
@@ -411,6 +422,7 @@ export function NoteDetailPage() {
   }, [totalPlaybackChars]);
 
   const handleForward3s = useCallback(() => {
+    autoFollowRef.current = true;
     const next = stepCharactersBySeconds(
       visibleCharsFloatRef.current,
       totalPlaybackChars,
@@ -426,6 +438,7 @@ export function NoteDetailPage() {
 
   const handleSeekPlayback = useCallback(
     (nextChars: number) => {
+      autoFollowRef.current = true;
       const clamped = Math.max(0, Math.min(totalPlaybackChars, Math.floor(nextChars)));
       visibleCharsFloatRef.current = clamped;
       setVisibleChars(clamped);
@@ -482,17 +495,91 @@ export function NoteDetailPage() {
     };
   }, [playbackMode, isPlaying, editorJson, totalPlaybackChars]);
 
-  // Keep active typing cursor visible when playing long notes
+  // Pause auto-scroll whenever the user scrolls up (mobile swipe or wheel),
+  // and resume automatically if they scroll back down to the active typing cursor.
   useEffect(() => {
-    if (!playbackMode || !isPlaying) return;
+    if (!playbackMode) return;
+    lastScrollYRef.current = window.scrollY;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0) {
+        autoFollowRef.current = false;
+      } else if (e.deltaY > 0 && !autoFollowRef.current) {
+        const el = cursorRef.current;
+        if (el) {
+          const rect = el.getBoundingClientRect();
+          if (rect.top >= 40 && rect.bottom <= window.innerHeight - 40) {
+            autoFollowRef.current = true;
+          }
+        }
+      }
+    };
+
+    const handleTouchStart = (e: TouchEvent) => {
+      touchStartYRef.current = e.touches[0]?.clientY ?? null;
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (touchStartYRef.current === null || !e.touches[0]) return;
+      const dy = e.touches[0].clientY - touchStartYRef.current;
+      // Finger dragging downward scrolls the page upward
+      if (dy > 8) {
+        autoFollowRef.current = false;
+      }
+    };
+
+    const handleScroll = () => {
+      const now = performance.now();
+      const currentY = window.scrollY;
+      if (now <= programmaticScrollUntilRef.current) {
+        lastScrollYRef.current = currentY;
+        return;
+      }
+      const deltaY = currentY - lastScrollYRef.current;
+      lastScrollYRef.current = currentY;
+
+      if (deltaY < -3) {
+        autoFollowRef.current = false;
+        return;
+      }
+
+      if (!autoFollowRef.current && deltaY > 3) {
+        const el = cursorRef.current;
+        if (el) {
+          const rect = el.getBoundingClientRect();
+          if (rect.top >= 40 && rect.bottom <= window.innerHeight - 40) {
+            autoFollowRef.current = true;
+          }
+        }
+      }
+    };
+
+    window.addEventListener('wheel', handleWheel, { passive: true });
+    window.addEventListener('touchstart', handleTouchStart, { passive: true });
+    window.addEventListener('touchmove', handleTouchMove, { passive: true });
+    window.addEventListener('scroll', handleScroll, { passive: true });
+
+    return () => {
+      window.removeEventListener('wheel', handleWheel);
+      window.removeEventListener('touchstart', handleTouchStart);
+      window.removeEventListener('touchmove', handleTouchMove);
+      window.removeEventListener('scroll', handleScroll);
+    };
+  }, [playbackMode]);
+
+  // Keep active typing cursor visible while playing long notes unless user scrolled up
+  useEffect(() => {
+    if (!playbackMode || !isPlaying || !autoFollowRef.current) return;
     const now = performance.now();
     if (now - lastAutoScrollMsRef.current < 260) return;
     const el = cursorRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    if (rect.bottom > window.innerHeight - 90 || rect.top < 90) {
+    if (rect.bottom > window.innerHeight - 90) {
       lastAutoScrollMsRef.current = now;
+      programmaticScrollUntilRef.current = now + 180;
       el.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+      lastScrollYRef.current = window.scrollY;
     }
   }, [playbackMode, isPlaying, visibleChars]);
 
@@ -649,6 +736,11 @@ export function NoteDetailPage() {
 
   const canDownloadLatestDocx =
     note.docxExportStatus === 'ready' && saveStatus !== 'saving';
+
+  const isDefaultFormatting =
+    !note.formattingProfileName ||
+    note.formattingProfileId === 'default-study-notes' ||
+    note.formattingProfileName === 'Default Study Notes';
 
   return (
     <div className="space-y-6">
@@ -976,6 +1068,7 @@ export function NoteDetailPage() {
               <TiptapJsonViewer
                 doc={slicedPlayback.doc}
                 cursorRef={cursorRef}
+                useDefaultFormatting={isDefaultFormatting}
                 cursorMode={
                   slicedPlayback.totalChars > 0 &&
                   slicedPlayback.visibleChars >= slicedPlayback.totalChars
@@ -993,6 +1086,7 @@ export function NoteDetailPage() {
               initialDoc={editorJson}
               syncVersion={editorSyncVersion}
               onChange={handleEditorChange}
+              useDefaultFormatting={isDefaultFormatting}
             />
           )}
         </div>

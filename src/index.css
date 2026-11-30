@@ -6,6 +6,7 @@
     --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
     --font-body: "DM Sans", ui-sans-serif, system-ui, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    --font-note-default: "Century Gothic", CenturyGothic, AppleGothic, "Questrial", ui-sans-serif, sans-serif;
 
     /* Light Theme: Warm white + Orange primary */
     --bg-canvas: #faf7f2;
@@ -232,4 +233,82 @@
 
 .typewriter-caret--active {
   animation: typewriter-caret-blink 0.9s steps(1, end) infinite;
+}
+
+/* Default Study Notes strict typography: Century Gothic, 14pt headers, 12pt terms, 11pt descriptions */
+.note-default-typography,
+.note-default-typography .ProseMirror {
+  font-family: var(--font-note-default);
+  font-size: 11pt;
+  line-height: 1.65;
+}
+
+.note-default-typography h1,
+.note-default-typography h2,
+.note-default-typography h3,
+.note-default-typography h4,
+.note-default-typography .ProseMirror h1,
+.note-default-typography .ProseMirror h2,
+.note-default-typography .ProseMirror h3 {
+  font-family: var(--font-note-default);
+  font-size: 14pt;
+  line-height: 1.35;
+}
+
+.note-default-typography p,
+.note-default-typography ul,
+.note-default-typography ol,
+.note-default-typography li,
+.note-default-typography blockquote,
+.note-default-typography table,
+.note-default-typography td,
+.note-default-typography .ProseMirror p,
+.note-default-typography .ProseMirror ul,
+.note-default-typography .ProseMirror ol,
+.note-default-typography .ProseMirror li,
+.note-default-typography .ProseMirror blockquote,
+.note-default-typography .ProseMirror table,
+.note-default-typography .ProseMirror td {
+  font-family: var(--font-note-default);
+  font-size: 11pt;
+}
+
+.note-default-typography th,
+.note-default-typography p strong,
+.note-default-typography li strong,
+.note-default-typography blockquote strong,
+.note-default-typography td strong,
+.note-default-typography p b,
+.note-default-typography li b,
+.note-default-typography blockquote b,
+.note-default-typography td b,
+.note-default-typography .ProseMirror th,
+.note-default-typography .ProseMirror p strong,
+.note-default-typography .ProseMirror li strong,
+.note-default-typography .ProseMirror blockquote strong,
+.note-default-typography .ProseMirror td strong,
+.note-default-typography .ProseMirror p b,
+.note-default-typography .ProseMirror li b,
+.note-default-typography .ProseMirror blockquote b,
+.note-default-typography .ProseMirror td b {
+  font-family: var(--font-note-default);
+  font-size: 12pt;
+  font-weight: 700;
+}
+
+.note-default-typography h1 strong,
+.note-default-typography h2 strong,
+.note-default-typography h3 strong,
+.note-default-typography h4 strong,
+.note-default-typography .ProseMirror h1 strong,
+.note-default-typography .ProseMirror h2 strong,
+.note-default-typography .ProseMirror h3 strong {
+  font-size: inherit;
+}
+
+.note-default-typography code,
+.note-default-typography pre,
+.note-default-typography .ProseMirror code,
+.note-default-typography .ProseMirror pre {
+  font-family: var(--font-mono);
 }

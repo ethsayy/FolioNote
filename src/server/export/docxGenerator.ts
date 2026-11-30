@@ -49,9 +49,45 @@ function mapTiptapAlignment(
   }
 }
 
-function tiptapInlineToRuns(nodes: TiptapNode[] | undefined): TextRun[] {
+interface DocxTypographyOptions {
+  fontFamily?: string;
+  descriptionSize: number; // half-points (22 = 11pt)
+  termSize: number; // half-points (24 = 12pt)
+  headerSize: number; // half-points (28 = 14pt)
+}
+
+const DEFAULT_DOCX_TYPOGRAPHY: DocxTypographyOptions = {
+  fontFamily: 'Century Gothic',
+  descriptionSize: 22, // 11pt
+  termSize: 24, // 12pt
+  headerSize: 28, // 14pt
+};
+
+const CUSTOM_DOCX_TYPOGRAPHY: DocxTypographyOptions = {
+  fontFamily: undefined,
+  descriptionSize: 22,
+  termSize: 22,
+  headerSize: 28,
+};
+
+function tiptapInlineToRuns(
+  nodes: TiptapNode[] | undefined,
+  typography: DocxTypographyOptions,
+  context: 'default' | 'heading' | 'tableHeader' = 'default'
+): TextRun[] {
   if (!Array.isArray(nodes) || nodes.length === 0) {
-    return [new TextRun('')];
+    return [
+      new TextRun({
+        text: '',
+        font: typography.fontFamily,
+        size:
+          context === 'heading'
+            ? typography.headerSize
+            : context === 'tableHeader'
+              ? typography.termSize
+              : typography.descriptionSize,
+      }),
+    ];
   }
 
   return nodes.map((node) => {
@@ -64,20 +100,30 @@ function tiptapInlineToRuns(nodes: TiptapNode[] | undefined): TextRun[] {
     const italic = marks.some((m) => m.type === 'italic');
     const underline = marks.some((m) => m.type === 'underline');
     const code = marks.some((m) => m.type === 'code');
+
+    const effectiveSize = code
+      ? 20
+      : context === 'heading'
+        ? typography.headerSize
+        : context === 'tableHeader' || bold
+          ? typography.termSize
+          : typography.descriptionSize;
+
     return new TextRun({
       text,
-      bold,
+      bold: context === 'heading' || context === 'tableHeader' ? true : bold,
       italics: italic,
       underline: underline ? {} : undefined,
-      font: code ? 'Courier New' : undefined,
-      size: code ? 20 : 22,
+      font: code ? 'Courier New' : typography.fontFamily,
+      size: effectiveSize,
     });
   });
 }
 
 function tiptapListToParagraphs(
   listNode: TiptapNode,
-  ordered: boolean
+  ordered: boolean,
+  typography: DocxTypographyOptions
 ): Paragraph[] {
   const items = Array.isArray(listNode.content) ? listNode.content : [];
   const paragraphs: Paragraph[] = [];
@@ -88,7 +134,7 @@ function tiptapListToParagraphs(
     const targetParas = itemParagraphs.length > 0 ? itemParagraphs : [{ type: 'paragraph', content: [] }];
 
     targetParas.forEach((para, paraIdx) => {
-      const runs = tiptapInlineToRuns(para.content);
+      const runs = tiptapInlineToRuns(para.content, typography, 'default');
       const alignment = mapTiptapAlignment(para.attrs?.textAlign);
 
       if (ordered) {
@@ -97,7 +143,15 @@ function tiptapListToParagraphs(
             alignment,
             children:
               paraIdx === 0
-                ? [new TextRun({ text: `${idx + 1}. `, bold: true, size: 22 }), ...runs]
+                ? [
+                    new TextRun({
+                      text: `${idx + 1}. `,
+                      bold: true,
+                      font: typography.fontFamily,
+                      size: typography.descriptionSize,
+                    }),
+                    ...runs,
+                  ]
                 : runs,
             indent: { left: 360 },
             spacing: { after: 100 },
@@ -120,7 +174,10 @@ function tiptapListToParagraphs(
   return paragraphs;
 }
 
-function tiptapTableToDocxTable(tableNode: TiptapNode): Table {
+function tiptapTableToDocxTable(
+  tableNode: TiptapNode,
+  typography: DocxTypographyOptions
+): Table {
   const rowNodes = Array.isArray(tableNode.content) ? tableNode.content : [];
   const rows = rowNodes.map((rowNode, rowIdx) => {
     const cellNodes = Array.isArray(rowNode.content) ? rowNode.content : [];
@@ -130,7 +187,11 @@ function tiptapTableToDocxTable(tableNode: TiptapNode): Table {
         (child) =>
           new Paragraph({
             alignment: mapTiptapAlignment(child.attrs?.textAlign),
-            children: tiptapInlineToRuns(child.content),
+            children: tiptapInlineToRuns(
+              child.content,
+              typography,
+              isHeader ? 'tableHeader' : 'default'
+            ),
             spacing: { before: 40, after: 40 },
           })
       );
@@ -327,7 +388,10 @@ async function buildImageParagraphs(node: TiptapNode): Promise<Paragraph[]> {
   }
 }
 
-async function tiptapDocToDocxChildren(doc: TiptapDoc): Promise<Array<Paragraph | Table>> {
+async function tiptapDocToDocxChildren(
+  doc: TiptapDoc,
+  typography: DocxTypographyOptions
+): Promise<Array<Paragraph | Table>> {
   const children: Array<Paragraph | Table> = [];
   const nodes = Array.isArray(doc.content) ? doc.content : [];
 
@@ -345,7 +409,7 @@ async function tiptapDocToDocxChildren(doc: TiptapDoc): Promise<Array<Paragraph 
           new Paragraph({
             heading: headingLevel,
             alignment: mapTiptapAlignment(node.attrs?.textAlign),
-            children: tiptapInlineToRuns(node.content),
+            children: tiptapInlineToRuns(node.content, typography, 'heading'),
             spacing: { before: level === 1 ? 120 : 240, after: 120 },
           })
         );
@@ -356,18 +420,18 @@ async function tiptapDocToDocxChildren(doc: TiptapDoc): Promise<Array<Paragraph 
         children.push(
           new Paragraph({
             alignment: mapTiptapAlignment(node.attrs?.textAlign),
-            children: tiptapInlineToRuns(node.content),
+            children: tiptapInlineToRuns(node.content, typography, 'default'),
             spacing: { after: 140 },
           })
         );
         break;
 
       case 'bulletList':
-        children.push(...tiptapListToParagraphs(node, false));
+        children.push(...tiptapListToParagraphs(node, false, typography));
         break;
 
       case 'orderedList':
-        children.push(...tiptapListToParagraphs(node, true));
+        children.push(...tiptapListToParagraphs(node, true, typography));
         break;
 
       case 'blockquote': {
@@ -376,7 +440,7 @@ async function tiptapDocToDocxChildren(doc: TiptapDoc): Promise<Array<Paragraph 
           children.push(
             new Paragraph({
               alignment: mapTiptapAlignment(p.attrs?.textAlign),
-              children: tiptapInlineToRuns(p.content),
+              children: tiptapInlineToRuns(p.content, typography, 'default'),
               indent: { left: 360 },
               shading: { fill: 'FAF7F2', type: ShadingType.CLEAR, color: 'auto' },
               spacing: { before: 80, after: 140 },
@@ -430,7 +494,7 @@ async function tiptapDocToDocxChildren(doc: TiptapDoc): Promise<Array<Paragraph 
         break;
 
       case 'table':
-        children.push(tiptapTableToDocxTable(node));
+        children.push(tiptapTableToDocxTable(node, typography));
         children.push(new Paragraph({ text: '', spacing: { after: 120 } }));
         break;
 
@@ -451,6 +515,10 @@ export async function generateDocxBufferFromNote(input: {
   sourceRefs?: NoteSourceRefEntry[];
   translatedToEnglish?: boolean;
 }): Promise<Buffer> {
+  const useDefaultStyle =
+    !input.formattingProfileName || input.formattingProfileName === 'Default Study Notes';
+  const typography = useDefaultStyle ? DEFAULT_DOCX_TYPOGRAPHY : CUSTOM_DOCX_TYPOGRAPHY;
+
   const children: Array<Paragraph | Table> = [];
 
   const metaParts = [
@@ -467,7 +535,8 @@ export async function generateDocxBufferFromNote(input: {
           new TextRun({
             text: metaParts.join('  ·  '),
             color: '5C554E',
-            size: 18,
+            font: typography.fontFamily,
+            size: typography.descriptionSize,
             italics: true,
           }),
         ],
@@ -476,14 +545,21 @@ export async function generateDocxBufferFromNote(input: {
     );
   }
 
-  children.push(...(await tiptapDocToDocxChildren(input.editorJson)));
+  children.push(...(await tiptapDocToDocxChildren(input.editorJson, typography)));
 
   const refs = input.sourceRefs ?? [];
   if (refs.length > 0) {
     children.push(
       new Paragraph({
         heading: HeadingLevel.HEADING_2,
-        children: [new TextRun({ text: 'Source References', bold: true })],
+        children: [
+          new TextRun({
+            text: 'Source References',
+            bold: true,
+            font: typography.fontFamily,
+            size: typography.headerSize,
+          }),
+        ],
         spacing: { before: 260, after: 100 },
       })
     );
@@ -500,7 +576,14 @@ export async function generateDocxBufferFromNote(input: {
         .join(' — ');
       children.push(
         new Paragraph({
-          children: [new TextRun({ text: line, size: 20, color: '5C554E' })],
+          children: [
+            new TextRun({
+              text: line,
+              font: typography.fontFamily,
+              size: typography.descriptionSize,
+              color: '5C554E',
+            }),
+          ],
           bullet: { level: 0 },
           spacing: { after: 60 },
         })
@@ -511,6 +594,27 @@ export async function generateDocxBufferFromNote(input: {
   const doc = new Document({
     creator: 'FolioNote',
     title: input.title,
+    styles: useDefaultStyle
+      ? {
+          default: {
+            document: {
+              run: {
+                font: 'Century Gothic',
+                size: 22,
+              },
+            },
+            heading1: {
+              run: { font: 'Century Gothic', size: 28, bold: true },
+            },
+            heading2: {
+              run: { font: 'Century Gothic', size: 28, bold: true },
+            },
+            heading3: {
+              run: { font: 'Century Gothic', size: 28, bold: true },
+            },
+          },
+        }
+      : undefined,
     sections: [
       {
         properties: {},

@@ -215,18 +215,22 @@ export interface BuiltinImportResult {
   profileJson: FormattingProfileJson;
 }
 
+export const DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE =
+  'Strictly use Century Gothic font: 14pt for headers, 12pt for terms, and 11pt for descriptions';
+
 export function createPendingBuiltinProfileJson(detailNote: string): FormattingProfileJson {
   return {
     name: 'Default Study Notes',
     headingHierarchy: ['Title', 'Main Topic', 'Subtopic'],
     organization: detailNote,
-    definitions: 'Unverified — awaiting complete reference analysis',
+    definitions: 'Key terms at 12pt bold followed by 11pt descriptions in Century Gothic',
     lists: ['bulleted'],
     examples: true,
     tables: 'Unverified — awaiting complete reference analysis',
     summarySection: true,
     tone: 'clear, student-friendly, academically accurate',
     formattingRules: [
+      DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE,
       'Do not fabricate formatting traits from unanalyzed documents',
       'Inspect or run built-in reference import when online and GEMINI_API_KEY is configured',
     ],
@@ -336,6 +340,16 @@ export async function runBuiltinReferenceImport(): Promise<BuiltinImportResult> 
       referenceNote: scopeNote,
     });
 
+    const enrichedProfile: FormattingProfileJson = {
+      ...aiProfile,
+      formattingRules: [
+        DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE,
+        ...aiProfile.formattingRules.filter(
+          (r) => r !== DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE
+        ),
+      ].slice(0, 15),
+    };
+
     return {
       statuses,
       importedCount,
@@ -343,7 +357,7 @@ export async function runBuiltinReferenceImport(): Promise<BuiltinImportResult> 
       failedParseCount,
       geminiAnalyzed: true,
       analysisMessage: scopeNote,
-      profileJson: aiProfile,
+      profileJson: enrichedProfile,
     };
   } catch (error) {
     // Never invent fake Gemini style analysis when GEMINI_API_KEY is missing or upstream fails;

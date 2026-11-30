@@ -447,7 +447,13 @@ export function FormattingPage() {
               </div>
             ) : null}
 
-            <dl className="mt-5 grid grid-cols-1 gap-4 border-t border-[var(--border-hairline)] pt-4 text-sm sm:grid-cols-3">
+            <dl className="mt-5 grid grid-cols-1 gap-4 border-t border-[var(--border-hairline)] pt-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <dt className="text-xs text-[var(--text-secondary)]">Typography</dt>
+                <dd className="mt-1 font-medium text-[var(--text-primary)]">
+                  Century Gothic · 14pt headers · 12pt terms · 11pt descriptions
+                </dd>
+              </div>
               <div>
                 <dt className="text-xs text-[var(--text-secondary)]">Heading hierarchy</dt>
                 <dd className="mt-1 font-medium text-[var(--text-primary)]">
@@ -455,7 +461,7 @@ export function FormattingPage() {
                 </dd>
               </div>
               <div>
-                <dt className="text-xs text-[var(--text-secondary)]">Definitions & tables</dt>
+                <dt className="text-xs text-[var(--text-secondary)]">Definitions &amp; tables</dt>
                 <dd className="mt-1 font-medium text-[var(--text-primary)]">
                   {builtinProfile.profileJson.definitions}
                 </dd>
