@@ -69,17 +69,6 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
-  app.get('/api/exports/:fileName', (req: Request, res: Response) => {
-    const allowed = ['FolioNote_Phases4_to_6.zip', 'folionote_phases4_to_6.bundle', 'folionote_phases4_to_6.patch'];
-    const fileName = req.params.fileName;
-    if (!allowed.includes(fileName)) {
-      res.status(404).json({ error: 'Export package not found.' });
-      return;
-    }
-    const filePath = path.resolve(process.cwd(), 'public/exports', fileName);
-    res.download(filePath, fileName);
-  });
-
   app.use('/api', createAuthRouter(repo, config));
   app.use('/api', createUploadsRouter(repo, workspaceRepo));
   app.use('/api', createFormattingRouter(repo, workspaceRepo));
