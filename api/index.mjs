@@ -79,9 +79,15 @@ function parseAllowedHosts(rawValue) {
     )
   );
 }
+function normalizeApiKey(rawValue) {
+  return stripWrappingQuotes(rawValue).replace(/^Bearer\s+/i, "").trim();
+}
 function normalizeSupabaseUrl(rawValue) {
-  const cleaned = stripWrappingQuotes(rawValue);
+  let cleaned = stripWrappingQuotes(rawValue);
   if (!cleaned) return "";
+  if (/^[a-z0-9-]+\.supabase\.(co|in|net)(\/.*)?$/i.test(cleaned)) {
+    cleaned = `https://${cleaned}`;
+  }
   try {
     const parsed = new URL(cleaned);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
@@ -111,8 +117,8 @@ function loadServerConfig(envInput = process.env) {
   }
   const raw = parsed.data;
   const supabaseUrl = normalizeSupabaseUrl(raw.SUPABASE_URL);
-  const supabaseAnonKey = stripWrappingQuotes(raw.SUPABASE_ANON_KEY);
-  const supabaseServiceRoleKey = stripWrappingQuotes(raw.SUPABASE_SERVICE_ROLE_KEY);
+  const supabaseAnonKey = normalizeApiKey(raw.SUPABASE_ANON_KEY);
+  const supabaseServiceRoleKey = normalizeApiKey(raw.SUPABASE_SERVICE_ROLE_KEY);
   const geminiApiKey = stripWrappingQuotes(raw.GEMINI_API_KEY);
   const geminiModel = stripWrappingQuotes(raw.GEMINI_MODEL);
   const vercelHost = stripWrappingQuotes(
@@ -497,7 +503,8 @@ var DatabaseConfigurationError = class extends Error {
 function classifySupabaseError(context, err) {
   const rawMessage = err?.message ?? "Unknown database error";
   const code = err?.code ?? "";
-  const combined = `${code} ${rawMessage} ${err?.details ?? ""} ${err?.hint ?? ""}`;
+  const statusStr = typeof err?.status === "number" ? String(err.status) : "";
+  const combined = `${code} ${statusStr} ${rawMessage} ${err?.details ?? ""} ${err?.hint ?? ""}`;
   if (code === "42P01" || code === "42703" || code === "PGRST205" || code === "PGRST204" || code === "PGRST202" || /Could not find the (table|function|column)|relation .* does not exist|column .* does not exist|schema cache/i.test(
     combined
   )) {
@@ -506,7 +513,7 @@ function classifySupabaseError(context, err) {
       503
     );
   }
-  if (/Invalid API key|No API key found|JWT|JWSInvalidSignature|PGRST301|invalid signature/i.test(
+  if (err?.status === 401 || /Invalid API key|No API key found|JWT|JWSInvalidSignature|PGRST301|invalid signature|Unauthorized/i.test(
     combined
   )) {
     return new DatabaseConfigurationError(
@@ -514,13 +521,13 @@ function classifySupabaseError(context, err) {
       503
     );
   }
-  if (code === "42501" || /row-level security policy|permission denied for (table|schema)/i.test(combined)) {
+  if (code === "42501" || err?.status === 403 || /row-level security policy|permission denied for (table|schema)/i.test(combined)) {
     return new DatabaseConfigurationError(
       "Supabase permission denied by RLS. Ensure SUPABASE_SERVICE_ROLE_KEY is the service_role secret key, not the anon public key.",
       503
     );
   }
-  if (/Invalid path specified in request URL|ENOTFOUND|ECONNREFUSED|fetch failed|Invalid URL/i.test(
+  if (err?.status === 404 || /Invalid path specified in request URL|ENOTFOUND|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|fetch failed|Failed to fetch|Invalid URL|ERR_TLS_|ERR_SSL_|CERT_|UNABLE_TO_VERIFY_LEAF_SIGNATURE/i.test(
     combined
   )) {
     return new DatabaseConfigurationError(
@@ -528,7 +535,7 @@ function classifySupabaseError(context, err) {
       503
     );
   }
-  if (/ETIMEDOUT|ECONNRESET|EAI_AGAIN|EPIPE|UND_ERR_|AbortError|TimeoutError|Unexpected token '<'|not valid JSON|\b(502|503|504|520|521|522|523|524|540)\b|Bad Gateway|Gateway Timeout|Project .* paused/i.test(
+  if (typeof err?.status === "number" && err.status >= 500 || /ETIMEDOUT|ECONNRESET|EAI_AGAIN|EPIPE|UND_ERR_|AbortError|TimeoutError|socket hang up|Unexpected token '<'|not valid JSON|\b(500|502|503|504|505|520|521|522|523|524|540)\b|Internal Server Error|Bad Gateway|Gateway Timeout|HTTP Version Not Supported|Project .* paused/i.test(
     combined
   )) {
     return new DatabaseConfigurationError(
@@ -561,38 +568,40 @@ var SupabaseAuthRepository = class {
     }
   }
   async createUserWithProfile(input) {
-    const { data: userRow, error: userErr } = await this.client.from("users").insert({
-      username: input.username,
-      password_hash: input.passwordHash,
-      recovery_key_hash: input.recoveryKeyHash,
-      deletion_status: "active"
-    }).select("id, username, created_at").single();
-    if (userErr) {
-      if (userErr.code === "23505") {
-        throw new ConflictError("Username is unavailable.");
+    return this.runAuthQuery("Failed to create user", async () => {
+      const { data: userRow, error: userErr } = await this.client.from("users").insert({
+        username: input.username,
+        password_hash: input.passwordHash,
+        recovery_key_hash: input.recoveryKeyHash,
+        deletion_status: "active"
+      }).select("id, username, created_at").single();
+      if (userErr) {
+        if (userErr.code === "23505") {
+          throw new ConflictError("Username is unavailable.");
+        }
+        throw classifySupabaseError("Failed to create user", userErr);
       }
-      throw classifySupabaseError("Failed to create user", userErr);
-    }
-    const { data: profileRow, error: profileErr } = await this.client.from("profiles").insert({
-      user_id: userRow.id,
-      theme: input.theme
-    }).select("user_id, theme, updated_at").single();
-    if (profileErr) {
-      await this.client.from("users").delete().eq("id", userRow.id);
-      throw classifySupabaseError("Failed to create profile", profileErr);
-    }
-    return {
-      user: {
-        id: userRow.id,
-        username: userRow.username,
-        createdAt: userRow.created_at
-      },
-      profile: {
-        userId: profileRow.user_id,
-        theme: profileRow.theme,
-        updatedAt: profileRow.updated_at
+      const { data: profileRow, error: profileErr } = await this.client.from("profiles").insert({
+        user_id: userRow.id,
+        theme: input.theme
+      }).select("user_id, theme, updated_at").single();
+      if (profileErr) {
+        await this.client.from("users").delete().eq("id", userRow.id);
+        throw classifySupabaseError("Failed to create profile", profileErr);
       }
-    };
+      return {
+        user: {
+          id: userRow.id,
+          username: userRow.username,
+          createdAt: userRow.created_at
+        },
+        profile: {
+          userId: profileRow.user_id,
+          theme: profileRow.theme,
+          updatedAt: profileRow.updated_at
+        }
+      };
+    });
   }
   async findUserByUsername(username) {
     return this.runAuthQuery("Failed to query user", async () => {
@@ -629,21 +638,23 @@ var SupabaseAuthRepository = class {
     });
   }
   async listUsersForAdmin(search) {
-    let query = this.client.from("users").select("id, username, deletion_status, created_at").order("created_at", { ascending: false }).limit(200);
-    const trimmed = search?.trim().toLowerCase() ?? "";
-    if (trimmed) {
-      query = query.ilike("username", `%${trimmed}%`);
-    }
-    const { data, error } = await query;
-    if (error) {
-      throw classifySupabaseError("Failed to list users for admin", error);
-    }
-    return (data ?? []).map((row) => ({
-      id: String(row.id),
-      username: String(row.username),
-      deletionStatus: row.deletion_status,
-      createdAt: String(row.created_at)
-    }));
+    return this.runAuthQuery("Failed to list users for admin", async () => {
+      let query = this.client.from("users").select("id, username, deletion_status, created_at").order("created_at", { ascending: false }).limit(200);
+      const trimmed = search?.trim().toLowerCase() ?? "";
+      if (trimmed) {
+        query = query.ilike("username", `%${trimmed}%`);
+      }
+      const { data, error } = await query;
+      if (error) {
+        throw classifySupabaseError("Failed to list users for admin", error);
+      }
+      return (data ?? []).map((row) => ({
+        id: String(row.id),
+        username: String(row.username),
+        deletionStatus: row.deletion_status,
+        createdAt: String(row.created_at)
+      }));
+    });
   }
   async getProfile(userId) {
     return this.runAuthQuery("Failed to load profile", async () => {
@@ -660,15 +671,17 @@ var SupabaseAuthRepository = class {
     });
   }
   async updateTheme(userId, theme) {
-    const { data, error } = await this.client.from("profiles").update({ theme }).eq("user_id", userId).select("user_id, theme, updated_at").single();
-    if (error) {
-      throw classifySupabaseError("Failed to update theme", error);
-    }
-    return {
-      userId: data.user_id,
-      theme: data.theme,
-      updatedAt: data.updated_at
-    };
+    return this.runAuthQuery("Failed to update theme", async () => {
+      const { data, error } = await this.client.from("profiles").update({ theme }).eq("user_id", userId).select("user_id, theme, updated_at").single();
+      if (error) {
+        throw classifySupabaseError("Failed to update theme", error);
+      }
+      return {
+        userId: data.user_id,
+        theme: data.theme,
+        updatedAt: data.updated_at
+      };
+    });
   }
   async createSession(input) {
     return this.runAuthQuery("Failed to create session", async () => {
@@ -726,81 +739,98 @@ var SupabaseAuthRepository = class {
     });
   }
   async touchSession(sessionId) {
-    await this.client.from("sessions").update({ last_seen_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", sessionId);
+    try {
+      await this.client.from("sessions").update({ last_seen_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", sessionId);
+    } catch {
+    }
   }
   async revokeSessionByTokenHash(tokenHash) {
-    const { error } = await this.client.from("sessions").delete().eq("token_hash", tokenHash);
-    if (error) {
-      throw classifySupabaseError("Failed to revoke session", error);
-    }
+    return this.runAuthQuery("Failed to revoke session", async () => {
+      const { error } = await this.client.from("sessions").delete().eq("token_hash", tokenHash);
+      if (error) {
+        throw classifySupabaseError("Failed to revoke session", error);
+      }
+    });
   }
   async revokeAllUserSessions(userId) {
-    const { error } = await this.client.from("sessions").delete().eq("user_id", userId);
-    if (error) {
-      throw classifySupabaseError("Failed to revoke user sessions", error);
-    }
+    return this.runAuthQuery("Failed to revoke user sessions", async () => {
+      const { error } = await this.client.from("sessions").delete().eq("user_id", userId);
+      if (error) {
+        throw classifySupabaseError("Failed to revoke user sessions", error);
+      }
+    });
   }
   async updatePasswordAndRecoveryKey(input) {
-    const { error } = await this.client.from("users").update({
-      password_hash: input.passwordHash,
-      recovery_key_hash: input.recoveryKeyHash
-    }).eq("id", input.userId);
-    if (error) {
-      throw classifySupabaseError("Failed to rotate credentials", error);
-    }
+    return this.runAuthQuery("Failed to rotate credentials", async () => {
+      const { error } = await this.client.from("users").update({
+        password_hash: input.passwordHash,
+        recovery_key_hash: input.recoveryKeyHash
+      }).eq("id", input.userId);
+      if (error) {
+        throw classifySupabaseError("Failed to rotate credentials", error);
+      }
+    });
   }
   async updateRecoveryKeyHash(input) {
-    const { error } = await this.client.from("users").update({ recovery_key_hash: input.recoveryKeyHash }).eq("id", input.userId);
-    if (error) {
-      throw classifySupabaseError("Failed to rotate recovery key", error);
-    }
+    return this.runAuthQuery("Failed to rotate recovery key", async () => {
+      const { error } = await this.client.from("users").update({ recovery_key_hash: input.recoveryKeyHash }).eq("id", input.userId);
+      if (error) {
+        throw classifySupabaseError("Failed to rotate recovery key", error);
+      }
+    });
   }
   async markUserPendingDeletion(userId) {
-    const { error } = await this.client.from("users").update({ deletion_status: "pending_deletion" }).eq("id", userId);
-    if (error) {
-      throw classifySupabaseError("Failed to mark account for deletion", error);
-    }
+    return this.runAuthQuery("Failed to mark account for deletion", async () => {
+      const { error } = await this.client.from("users").update({ deletion_status: "pending_deletion" }).eq("id", userId);
+      if (error) {
+        throw classifySupabaseError("Failed to mark account for deletion", error);
+      }
+    });
   }
   async purgeUserAuthData(userId) {
-    const { error: sessionsErr } = await this.client.from("sessions").delete().eq("user_id", userId);
-    if (sessionsErr) {
-      throw classifySupabaseError("Failed to delete user sessions", sessionsErr);
-    }
-    const { error: profilesErr } = await this.client.from("profiles").delete().eq("user_id", userId);
-    if (profilesErr) {
-      throw classifySupabaseError("Failed to delete user profile", profilesErr);
-    }
+    return this.runAuthQuery("Failed to purge user auth data", async () => {
+      const { error: sessionsErr } = await this.client.from("sessions").delete().eq("user_id", userId);
+      if (sessionsErr) {
+        throw classifySupabaseError("Failed to delete user sessions", sessionsErr);
+      }
+      const { error: profilesErr } = await this.client.from("profiles").delete().eq("user_id", userId);
+      if (profilesErr) {
+        throw classifySupabaseError("Failed to delete user profile", profilesErr);
+      }
+    });
   }
   async finalizeUserDeletion(userId) {
-    const tablesToVerify = [
-      "quiz_attempts",
-      "quiz_usage",
-      "quizzes",
-      "generation_usage",
-      "notes",
-      "groups",
-      "formatting_files",
-      "formatting_profiles",
-      "uploads",
-      "profiles",
-      "sessions"
-    ];
-    for (const table of tablesToVerify) {
-      const { count, error } = await this.client.from(table).select("*", { count: "exact", head: true }).eq("user_id", userId);
-      if (error) {
-        if (table === "quiz_usage" && (error.code === "42P01" || error.code === "PGRST205")) {
-          continue;
+    return this.runAuthQuery("Failed to finalize account deletion", async () => {
+      const tablesToVerify = [
+        "quiz_attempts",
+        "quiz_usage",
+        "quizzes",
+        "generation_usage",
+        "notes",
+        "groups",
+        "formatting_files",
+        "formatting_profiles",
+        "uploads",
+        "profiles",
+        "sessions"
+      ];
+      for (const table of tablesToVerify) {
+        const { count, error } = await this.client.from(table).select("*", { count: "exact", head: true }).eq("user_id", userId);
+        if (error) {
+          if (table === "quiz_usage" && (error.code === "42P01" || error.code === "PGRST205")) {
+            continue;
+          }
+          throw classifySupabaseError(`Failed to verify cleanup for ${table}`, error);
         }
-        throw classifySupabaseError(`Failed to verify cleanup for ${table}`, error);
+        if ((count ?? 0) > 0) {
+          throw new Error(`Owned rows still remain in ${table}; username not released.`);
+        }
       }
-      if ((count ?? 0) > 0) {
-        throw new Error(`Owned rows still remain in ${table}; username not released.`);
+      const { error: delUserErr } = await this.client.from("users").delete().eq("id", userId).eq("deletion_status", "pending_deletion");
+      if (delUserErr) {
+        throw classifySupabaseError("Failed to finalize account deletion", delUserErr);
       }
-    }
-    const { error: delUserErr } = await this.client.from("users").delete().eq("id", userId).eq("deletion_status", "pending_deletion");
-    if (delUserErr) {
-      throw classifySupabaseError("Failed to finalize account deletion", delUserErr);
-    }
+    });
   }
   isMissingAdminMigration(err) {
     if (!err) return false;
@@ -831,35 +861,39 @@ var SupabaseAuthRepository = class {
     });
   }
   async bootstrapAdminCredential(input) {
-    const { error } = await this.client.from("admin_credentials").insert({
-      username: input.username,
-      password_hash: input.passwordHash
-    });
-    if (error) {
-      if (error.code === "23505") {
-        return false;
-      }
-      if (this.isMissingAdminMigration(error)) {
-        throw this.missingAdminMigrationError();
-      }
-      throw classifySupabaseError("Failed to initialize admin account", error);
-    }
-    return true;
-  }
-  async updateAdminPasswordHash(input) {
-    const { error } = await this.client.from("admin_credentials").upsert(
-      {
+    return this.runAuthQuery("Failed to initialize admin account", async () => {
+      const { error } = await this.client.from("admin_credentials").insert({
         username: input.username,
         password_hash: input.passwordHash
-      },
-      { onConflict: "username" }
-    );
-    if (error) {
-      if (this.isMissingAdminMigration(error)) {
-        throw this.missingAdminMigrationError();
+      });
+      if (error) {
+        if (error.code === "23505") {
+          return false;
+        }
+        if (this.isMissingAdminMigration(error)) {
+          throw this.missingAdminMigrationError();
+        }
+        throw classifySupabaseError("Failed to initialize admin account", error);
       }
-      throw classifySupabaseError("Failed to update admin password", error);
-    }
+      return true;
+    });
+  }
+  async updateAdminPasswordHash(input) {
+    return this.runAuthQuery("Failed to update admin password", async () => {
+      const { error } = await this.client.from("admin_credentials").upsert(
+        {
+          username: input.username,
+          password_hash: input.passwordHash
+        },
+        { onConflict: "username" }
+      );
+      if (error) {
+        if (this.isMissingAdminMigration(error)) {
+          throw this.missingAdminMigrationError();
+        }
+        throw classifySupabaseError("Failed to update admin password", error);
+      }
+    });
   }
   async createAdminSession(input) {
     return this.runAuthQuery("Failed to create admin session", async () => {
@@ -906,25 +940,32 @@ var SupabaseAuthRepository = class {
     });
   }
   async touchAdminSession(sessionId) {
-    await this.client.from("admin_sessions").update({ last_seen_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", sessionId);
+    try {
+      await this.client.from("admin_sessions").update({ last_seen_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", sessionId);
+    } catch {
+    }
   }
   async revokeAdminSessionByTokenHash(tokenHash) {
-    const { error } = await this.client.from("admin_sessions").delete().eq("token_hash", tokenHash);
-    if (error && !this.isMissingAdminMigration(error)) {
-      throw classifySupabaseError("Failed to revoke admin session", error);
-    }
+    return this.runAuthQuery("Failed to revoke admin session", async () => {
+      const { error } = await this.client.from("admin_sessions").delete().eq("token_hash", tokenHash);
+      if (error && !this.isMissingAdminMigration(error)) {
+        throw classifySupabaseError("Failed to revoke admin session", error);
+      }
+    });
   }
   async revokeAllAdminSessions(username) {
-    let query = this.client.from("admin_sessions").delete();
-    if (username) {
-      query = query.eq("username", username);
-    } else {
-      query = query.neq("username", "");
-    }
-    const { error } = await query;
-    if (error && !this.isMissingAdminMigration(error)) {
-      throw classifySupabaseError("Failed to revoke admin sessions", error);
-    }
+    return this.runAuthQuery("Failed to revoke admin sessions", async () => {
+      let query = this.client.from("admin_sessions").delete();
+      if (username) {
+        query = query.eq("username", username);
+      } else {
+        query = query.neq("username", "");
+      }
+      const { error } = await query;
+      if (error && !this.isMissingAdminMigration(error)) {
+        throw classifySupabaseError("Failed to revoke admin sessions", error);
+      }
+    });
   }
 };
 
@@ -7857,14 +7898,15 @@ function isLocalHostname(hostHeader) {
   const hostOnly = hostHeader.split(":")[0].trim().toLowerCase();
   return hostOnly === "localhost" || hostOnly === "127.0.0.1" || hostOnly === "::1";
 }
+function firstHeaderValue(value) {
+  const raw = Array.isArray(value) ? value[0] : value;
+  return typeof raw === "string" ? raw.split(",")[0].trim() : "";
+}
 function isHttpsRequest(req, appUrl = "") {
-  const forwardedProto = req.headers["x-forwarded-proto"];
-  if (typeof forwardedProto === "string") {
-    const firstProto = forwardedProto.split(",")[0].trim().toLowerCase();
-    if (firstProto === "https") return true;
-  }
-  const forwarded = req.headers.forwarded;
-  if (typeof forwarded === "string" && /proto=https\b/i.test(forwarded)) {
+  const firstProto = firstHeaderValue(req.headers["x-forwarded-proto"]).toLowerCase();
+  if (firstProto === "https") return true;
+  const forwarded = firstHeaderValue(req.headers.forwarded);
+  if (forwarded && /proto=https\b/i.test(forwarded)) {
     return true;
   }
   if (String(req.headers["x-forwarded-ssl"] ?? "").toLowerCase() === "on") {
@@ -7881,8 +7923,7 @@ function isHttpsRequest(req, appUrl = "") {
   if (typeof referer === "string" && referer.toLowerCase().startsWith("https://")) {
     return true;
   }
-  const forwardedHost = req.headers["x-forwarded-host"];
-  const effectiveHost = (typeof forwardedHost === "string" ? forwardedHost.split(",")[0].trim() : "") || req.headers.host || "";
+  const effectiveHost = firstHeaderValue(req.headers["x-forwarded-host"]) || req.headers.host || "";
   if (appUrl.toLowerCase().startsWith("https://") && effectiveHost && !isLocalHostname(effectiveHost)) {
     return true;
   }
@@ -7975,8 +8016,7 @@ function verifyCsrfOrigin(appUrl) {
     }
     const origin = req.headers.origin;
     const referer = req.headers.referer;
-    const forwardedHost = req.headers["x-forwarded-host"];
-    const hostHeader = (typeof forwardedHost === "string" ? forwardedHost.split(",")[0].trim() : "") || req.headers.host || "";
+    const hostHeader = firstHeaderValue(req.headers["x-forwarded-host"]) || req.headers.host || "";
     const allowedHosts = /* @__PURE__ */ new Set();
     if (hostHeader) allowedHosts.add(hostHeader.toLowerCase());
     if (appUrl) {
@@ -8578,7 +8618,7 @@ function getClientKey(req, suffix) {
 }
 function createAuthRouter(repo, config, deps = {}) {
   const router = Router2();
-  const requireAuth = createRequireAuth(repo);
+  const requireAuth = createRequireAuth(repo, config.appUrl);
   const registerLimiter = new SlidingWindowRateLimiter(10, 15 * 60 * 1e3);
   const loginLimiter = new SlidingWindowRateLimiter(15, 15 * 60 * 1e3);
   const recoverLimiter = new SlidingWindowRateLimiter(8, 15 * 60 * 1e3);

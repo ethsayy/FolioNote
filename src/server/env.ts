@@ -114,9 +114,17 @@ function parseAllowedHosts(rawValue: string | undefined): string[] {
   );
 }
 
+function normalizeApiKey(rawValue: string): string {
+  return stripWrappingQuotes(rawValue).replace(/^Bearer\s+/i, '').trim();
+}
+
 export function normalizeSupabaseUrl(rawValue: string): string {
-  const cleaned = stripWrappingQuotes(rawValue);
+  let cleaned = stripWrappingQuotes(rawValue);
   if (!cleaned) return '';
+
+  if (/^[a-z0-9-]+\.supabase\.(co|in|net)(\/.*)?$/i.test(cleaned)) {
+    cleaned = `https://${cleaned}`;
+  }
 
   try {
     const parsed = new URL(cleaned);
@@ -162,8 +170,8 @@ export function loadServerConfig(envInput: NodeJS.ProcessEnv = process.env): Ser
 
   const raw = parsed.data;
   const supabaseUrl = normalizeSupabaseUrl(raw.SUPABASE_URL);
-  const supabaseAnonKey = stripWrappingQuotes(raw.SUPABASE_ANON_KEY);
-  const supabaseServiceRoleKey = stripWrappingQuotes(raw.SUPABASE_SERVICE_ROLE_KEY);
+  const supabaseAnonKey = normalizeApiKey(raw.SUPABASE_ANON_KEY);
+  const supabaseServiceRoleKey = normalizeApiKey(raw.SUPABASE_SERVICE_ROLE_KEY);
   const geminiApiKey = stripWrappingQuotes(raw.GEMINI_API_KEY);
   const geminiModel = stripWrappingQuotes(raw.GEMINI_MODEL);
   const vercelHost = stripWrappingQuotes(

@@ -992,4 +992,113 @@ test('loadServerConfig treats blank optional env vars as defaults and classifySu
   assert.equal(htmlGatewayErr.statusCode, 503);
 });
 
+test('normalizeSupabaseUrl handles bare project hostnames and classifySupabaseError handles 500/505/TLS/401/403/404', () => {
+  assert.equal(
+    normalizeSupabaseUrl('abc123xyz.supabase.co/rest/v1'),
+    'https://abc123xyz.supabase.co'
+  );
+  const cfg = loadServerConfig({
+    NODE_ENV: 'test',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+    SUPABASE_URL: 'abc123xyz.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'Bearer test-service-role-key',
+  });
+  assert.equal(cfg.supabaseUrl, 'https://abc123xyz.supabase.co');
+  assert.equal(cfg.supabaseServiceRoleKey, 'test-service-role-key');
+  assert.equal(cfg.backendMode, 'supabase');
 
+  for (const errInput of [
+    { status: 505, message: 'HTTP Version Not Supported' },
+    { status: 500, message: 'Internal Server Error' },
+    { message: 'socket hang up' },
+    { message: 'TypeError: Failed to fetch' },
+    { status: 401, message: 'Unauthorized' },
+    { status: 403, message: 'Forbidden' },
+    { status: 404, message: 'Not Found' },
+  ]) {
+    const classified = classifySupabaseError('Failed auth operation', errInput);
+    assert.ok(
+      classified instanceof DatabaseConfigurationError,
+      `Expected DatabaseConfigurationError for ${JSON.stringify(errInput)}`
+    );
+    assert.equal(classified.statusCode, 503);
+  }
+});
+
+test('register and logout return 503 DatabaseConfigurationError instead of 500 on upstream 505/network failure', async () => {
+  const { SupabaseAuthRepository } = await import('../db/supabaseRepo');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-supabase-505-'));
+  const repo = new SupabaseAuthRepository('https://example.supabase.co', 'test-key');
+  // Simulate an upstream HTTP 505 or socket failure thrown by fetch inside Supabase client
+  (repo as unknown as { client: unknown }).client = {
+    from() {
+      return {
+        insert() {
+          return {
+            select() {
+              return {
+                single: async () => {
+                  throw new Error('505 HTTP Version Not Supported');
+                },
+              };
+            },
+          };
+        },
+        delete() {
+          return {
+            eq: async () => {
+              throw new Error('socket hang up');
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const app = createApp({
+    repo,
+    workspaceRepo: new LocalDevWorkspaceRepository(tempDir),
+    notesRepo: new LocalDevNotesRepository(tempDir),
+    quizzesRepo: new LocalDevQuizzesRepository(tempDir),
+    config: loadServerConfig({
+      NODE_ENV: 'test',
+      ALLOW_LOCAL_DEV_STORE: 'true',
+      GEMINI_API_KEY: '',
+      SUPABASE_URL: '',
+      SUPABASE_SERVICE_ROLE_KEY: '',
+    }),
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'resilience_user',
+        password: 'Password1!',
+        confirmPassword: 'Password1!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(regRes.status, 503);
+    const regBody = (await regRes.json()) as { error: string };
+    assert.match(regBody.error, /Unable to reach Supabase/i);
+
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        'X-Requested-With': 'FolioNote',
+        Cookie: 'fn_session=some-token-value',
+      },
+    });
+    assert.equal(logoutRes.status, 503);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

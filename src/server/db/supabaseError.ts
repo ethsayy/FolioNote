@@ -10,11 +10,15 @@ export class DatabaseConfigurationError extends Error {
 
 export function classifySupabaseError(
   context: string,
-  err: { message?: string; code?: string; details?: string; hint?: string } | null | undefined
+  err:
+    | { message?: string; code?: string; details?: string; hint?: string; status?: number }
+    | null
+    | undefined
 ): Error {
   const rawMessage = err?.message ?? 'Unknown database error';
   const code = err?.code ?? '';
-  const combined = `${code} ${rawMessage} ${err?.details ?? ''} ${err?.hint ?? ''}`;
+  const statusStr = typeof err?.status === 'number' ? String(err.status) : '';
+  const combined = `${code} ${statusStr} ${rawMessage} ${err?.details ?? ''} ${err?.hint ?? ''}`;
 
   if (
     code === '42P01' ||
@@ -33,7 +37,8 @@ export function classifySupabaseError(
   }
 
   if (
-    /Invalid API key|No API key found|JWT|JWSInvalidSignature|PGRST301|invalid signature/i.test(
+    err?.status === 401 ||
+    /Invalid API key|No API key found|JWT|JWSInvalidSignature|PGRST301|invalid signature|Unauthorized/i.test(
       combined
     )
   ) {
@@ -45,6 +50,7 @@ export function classifySupabaseError(
 
   if (
     code === '42501' ||
+    err?.status === 403 ||
     /row-level security policy|permission denied for (table|schema)/i.test(combined)
   ) {
     return new DatabaseConfigurationError(
@@ -54,7 +60,8 @@ export function classifySupabaseError(
   }
 
   if (
-    /Invalid path specified in request URL|ENOTFOUND|ECONNREFUSED|fetch failed|Invalid URL/i.test(
+    err?.status === 404 ||
+    /Invalid path specified in request URL|ENOTFOUND|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|fetch failed|Failed to fetch|Invalid URL|ERR_TLS_|ERR_SSL_|CERT_|UNABLE_TO_VERIFY_LEAF_SIGNATURE/i.test(
       combined
     )
   ) {
@@ -65,7 +72,8 @@ export function classifySupabaseError(
   }
 
   if (
-    /ETIMEDOUT|ECONNRESET|EAI_AGAIN|EPIPE|UND_ERR_|AbortError|TimeoutError|Unexpected token '<'|not valid JSON|\b(502|503|504|520|521|522|523|524|540)\b|Bad Gateway|Gateway Timeout|Project .* paused/i.test(
+    (typeof err?.status === 'number' && err.status >= 500) ||
+    /ETIMEDOUT|ECONNRESET|EAI_AGAIN|EPIPE|UND_ERR_|AbortError|TimeoutError|socket hang up|Unexpected token '<'|not valid JSON|\b(500|502|503|504|505|520|521|522|523|524|540)\b|Internal Server Error|Bad Gateway|Gateway Timeout|HTTP Version Not Supported|Project .* paused/i.test(
       combined
     )
   ) {

@@ -54,15 +54,17 @@ function isLocalHostname(hostHeader: string): boolean {
   return hostOnly === 'localhost' || hostOnly === '127.0.0.1' || hostOnly === '::1';
 }
 
-export function isHttpsRequest(req: Request, appUrl = ''): boolean {
-  const forwardedProto = req.headers['x-forwarded-proto'];
-  if (typeof forwardedProto === 'string') {
-    const firstProto = forwardedProto.split(',')[0].trim().toLowerCase();
-    if (firstProto === 'https') return true;
-  }
+function firstHeaderValue(value: string | string[] | undefined): string {
+  const raw = Array.isArray(value) ? value[0] : value;
+  return typeof raw === 'string' ? raw.split(',')[0].trim() : '';
+}
 
-  const forwarded = req.headers.forwarded;
-  if (typeof forwarded === 'string' && /proto=https\b/i.test(forwarded)) {
+export function isHttpsRequest(req: Request, appUrl = ''): boolean {
+  const firstProto = firstHeaderValue(req.headers['x-forwarded-proto']).toLowerCase();
+  if (firstProto === 'https') return true;
+
+  const forwarded = firstHeaderValue(req.headers.forwarded);
+  if (forwarded && /proto=https\b/i.test(forwarded)) {
     return true;
   }
 
@@ -84,9 +86,8 @@ export function isHttpsRequest(req: Request, appUrl = ''): boolean {
     return true;
   }
 
-  const forwardedHost = req.headers['x-forwarded-host'];
   const effectiveHost =
-    (typeof forwardedHost === 'string' ? forwardedHost.split(',')[0].trim() : '') ||
+    firstHeaderValue(req.headers['x-forwarded-host']) ||
     req.headers.host ||
     '';
 
@@ -245,9 +246,8 @@ export function verifyCsrfOrigin(appUrl: string) {
 
     const origin = req.headers.origin;
     const referer = req.headers.referer;
-    const forwardedHost = req.headers['x-forwarded-host'];
     const hostHeader =
-      (typeof forwardedHost === 'string' ? forwardedHost.split(',')[0].trim() : '') ||
+      firstHeaderValue(req.headers['x-forwarded-host']) ||
       req.headers.host ||
       '';
 

@@ -68,7 +68,7 @@ export function createAuthRouter(
   deps: AuthRouterDeps = {}
 ): Router {
   const router = Router();
-  const requireAuth = createRequireAuth(repo);
+  const requireAuth = createRequireAuth(repo, config.appUrl);
 
   const registerLimiter = new SlidingWindowRateLimiter(10, 15 * 60 * 1000);
   const loginLimiter = new SlidingWindowRateLimiter(15, 15 * 60 * 1000);

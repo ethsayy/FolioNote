@@ -41,51 +41,53 @@ export class SupabaseAuthRepository implements AuthRepository {
     recoveryKeyHash: string;
     theme: ThemeMode;
   }): Promise<{ user: PublicUser; profile: UserProfile }> {
-    const { data: userRow, error: userErr } = await this.client
-      .from('users')
-      .insert({
-        username: input.username,
-        password_hash: input.passwordHash,
-        recovery_key_hash: input.recoveryKeyHash,
-        deletion_status: 'active',
-      })
-      .select('id, username, created_at')
-      .single();
+    return this.runAuthQuery('Failed to create user', async () => {
+      const { data: userRow, error: userErr } = await this.client
+        .from('users')
+        .insert({
+          username: input.username,
+          password_hash: input.passwordHash,
+          recovery_key_hash: input.recoveryKeyHash,
+          deletion_status: 'active',
+        })
+        .select('id, username, created_at')
+        .single();
 
-    if (userErr) {
-      if (userErr.code === '23505') {
-        throw new ConflictError('Username is unavailable.');
+      if (userErr) {
+        if (userErr.code === '23505') {
+          throw new ConflictError('Username is unavailable.');
+        }
+        throw classifySupabaseError('Failed to create user', userErr);
       }
-      throw classifySupabaseError('Failed to create user', userErr);
-    }
 
-    const { data: profileRow, error: profileErr } = await this.client
-      .from('profiles')
-      .insert({
-        user_id: userRow.id,
-        theme: input.theme,
-      })
-      .select('user_id, theme, updated_at')
-      .single();
+      const { data: profileRow, error: profileErr } = await this.client
+        .from('profiles')
+        .insert({
+          user_id: userRow.id,
+          theme: input.theme,
+        })
+        .select('user_id, theme, updated_at')
+        .single();
 
-    if (profileErr) {
-      // Compensating cleanup so partial user rows are never orphaned
-      await this.client.from('users').delete().eq('id', userRow.id);
-      throw classifySupabaseError('Failed to create profile', profileErr);
-    }
+      if (profileErr) {
+        // Compensating cleanup so partial user rows are never orphaned
+        await this.client.from('users').delete().eq('id', userRow.id);
+        throw classifySupabaseError('Failed to create profile', profileErr);
+      }
 
-    return {
-      user: {
-        id: userRow.id,
-        username: userRow.username,
-        createdAt: userRow.created_at,
-      },
-      profile: {
-        userId: profileRow.user_id,
-        theme: profileRow.theme as ThemeMode,
-        updatedAt: profileRow.updated_at,
-      },
-    };
+      return {
+        user: {
+          id: userRow.id,
+          username: userRow.username,
+          createdAt: userRow.created_at,
+        },
+        profile: {
+          userId: profileRow.user_id,
+          theme: profileRow.theme as ThemeMode,
+          updatedAt: profileRow.updated_at,
+        },
+      };
+    });
   }
 
   async findUserByUsername(username: string): Promise<StoredUser | null> {
@@ -137,28 +139,30 @@ export class SupabaseAuthRepository implements AuthRepository {
   }
 
   async listUsersForAdmin(search?: string): Promise<AdminListedUser[]> {
-    let query = this.client
-      .from('users')
-      .select('id, username, deletion_status, created_at')
-      .order('created_at', { ascending: false })
-      .limit(200);
+    return this.runAuthQuery('Failed to list users for admin', async () => {
+      let query = this.client
+        .from('users')
+        .select('id, username, deletion_status, created_at')
+        .order('created_at', { ascending: false })
+        .limit(200);
 
-    const trimmed = search?.trim().toLowerCase() ?? '';
-    if (trimmed) {
-      query = query.ilike('username', `%${trimmed}%`);
-    }
+      const trimmed = search?.trim().toLowerCase() ?? '';
+      if (trimmed) {
+        query = query.ilike('username', `%${trimmed}%`);
+      }
 
-    const { data, error } = await query;
-    if (error) {
-      throw classifySupabaseError('Failed to list users for admin', error);
-    }
+      const { data, error } = await query;
+      if (error) {
+        throw classifySupabaseError('Failed to list users for admin', error);
+      }
 
-    return (data ?? []).map((row) => ({
-      id: String(row.id),
-      username: String(row.username),
-      deletionStatus: row.deletion_status as AdminListedUser['deletionStatus'],
-      createdAt: String(row.created_at),
-    }));
+      return (data ?? []).map((row) => ({
+        id: String(row.id),
+        username: String(row.username),
+        deletionStatus: row.deletion_status as AdminListedUser['deletionStatus'],
+        createdAt: String(row.created_at),
+      }));
+    });
   }
 
   async getProfile(userId: string): Promise<UserProfile | null> {
@@ -183,22 +187,24 @@ export class SupabaseAuthRepository implements AuthRepository {
   }
 
   async updateTheme(userId: string, theme: ThemeMode): Promise<UserProfile> {
-    const { data, error } = await this.client
-      .from('profiles')
-      .update({ theme })
-      .eq('user_id', userId)
-      .select('user_id, theme, updated_at')
-      .single();
+    return this.runAuthQuery('Failed to update theme', async () => {
+      const { data, error } = await this.client
+        .from('profiles')
+        .update({ theme })
+        .eq('user_id', userId)
+        .select('user_id, theme, updated_at')
+        .single();
 
-    if (error) {
-      throw classifySupabaseError('Failed to update theme', error);
-    }
+      if (error) {
+        throw classifySupabaseError('Failed to update theme', error);
+      }
 
-    return {
-      userId: data.user_id,
-      theme: data.theme as ThemeMode,
-      updatedAt: data.updated_at,
-    };
+      return {
+        userId: data.user_id,
+        theme: data.theme as ThemeMode,
+        updatedAt: data.updated_at,
+      };
+    });
   }
 
   async createSession(input: {
@@ -282,24 +288,32 @@ export class SupabaseAuthRepository implements AuthRepository {
   }
 
   async touchSession(sessionId: string): Promise<void> {
-    await this.client
-      .from('sessions')
-      .update({ last_seen_at: new Date().toISOString() })
-      .eq('id', sessionId);
+    try {
+      await this.client
+        .from('sessions')
+        .update({ last_seen_at: new Date().toISOString() })
+        .eq('id', sessionId);
+    } catch {
+      // Non-critical session activity timestamp update
+    }
   }
 
   async revokeSessionByTokenHash(tokenHash: string): Promise<void> {
-    const { error } = await this.client.from('sessions').delete().eq('token_hash', tokenHash);
-    if (error) {
-      throw classifySupabaseError('Failed to revoke session', error);
-    }
+    return this.runAuthQuery('Failed to revoke session', async () => {
+      const { error } = await this.client.from('sessions').delete().eq('token_hash', tokenHash);
+      if (error) {
+        throw classifySupabaseError('Failed to revoke session', error);
+      }
+    });
   }
 
   async revokeAllUserSessions(userId: string): Promise<void> {
-    const { error } = await this.client.from('sessions').delete().eq('user_id', userId);
-    if (error) {
-      throw classifySupabaseError('Failed to revoke user sessions', error);
-    }
+    return this.runAuthQuery('Failed to revoke user sessions', async () => {
+      const { error } = await this.client.from('sessions').delete().eq('user_id', userId);
+      if (error) {
+        throw classifySupabaseError('Failed to revoke user sessions', error);
+      }
+    });
   }
 
   async updatePasswordAndRecoveryKey(input: {
@@ -307,104 +321,114 @@ export class SupabaseAuthRepository implements AuthRepository {
     passwordHash: string;
     recoveryKeyHash: string;
   }): Promise<void> {
-    const { error } = await this.client
-      .from('users')
-      .update({
-        password_hash: input.passwordHash,
-        recovery_key_hash: input.recoveryKeyHash,
-      })
-      .eq('id', input.userId);
+    return this.runAuthQuery('Failed to rotate credentials', async () => {
+      const { error } = await this.client
+        .from('users')
+        .update({
+          password_hash: input.passwordHash,
+          recovery_key_hash: input.recoveryKeyHash,
+        })
+        .eq('id', input.userId);
 
-    if (error) {
-      throw classifySupabaseError('Failed to rotate credentials', error);
-    }
+      if (error) {
+        throw classifySupabaseError('Failed to rotate credentials', error);
+      }
+    });
   }
 
   async updateRecoveryKeyHash(input: {
     userId: string;
     recoveryKeyHash: string;
   }): Promise<void> {
-    const { error } = await this.client
-      .from('users')
-      .update({ recovery_key_hash: input.recoveryKeyHash })
-      .eq('id', input.userId);
+    return this.runAuthQuery('Failed to rotate recovery key', async () => {
+      const { error } = await this.client
+        .from('users')
+        .update({ recovery_key_hash: input.recoveryKeyHash })
+        .eq('id', input.userId);
 
-    if (error) {
-      throw classifySupabaseError('Failed to rotate recovery key', error);
-    }
+      if (error) {
+        throw classifySupabaseError('Failed to rotate recovery key', error);
+      }
+    });
   }
 
   async markUserPendingDeletion(userId: string): Promise<void> {
-    const { error } = await this.client
-      .from('users')
-      .update({ deletion_status: 'pending_deletion' })
-      .eq('id', userId);
+    return this.runAuthQuery('Failed to mark account for deletion', async () => {
+      const { error } = await this.client
+        .from('users')
+        .update({ deletion_status: 'pending_deletion' })
+        .eq('id', userId);
 
-    if (error) {
-      throw classifySupabaseError('Failed to mark account for deletion', error);
-    }
+      if (error) {
+        throw classifySupabaseError('Failed to mark account for deletion', error);
+      }
+    });
   }
 
   async purgeUserAuthData(userId: string): Promise<void> {
-    const { error: sessionsErr } = await this.client
-      .from('sessions')
-      .delete()
-      .eq('user_id', userId);
-    if (sessionsErr) {
-      throw classifySupabaseError('Failed to delete user sessions', sessionsErr);
-    }
+    return this.runAuthQuery('Failed to purge user auth data', async () => {
+      const { error: sessionsErr } = await this.client
+        .from('sessions')
+        .delete()
+        .eq('user_id', userId);
+      if (sessionsErr) {
+        throw classifySupabaseError('Failed to delete user sessions', sessionsErr);
+      }
 
-    const { error: profilesErr } = await this.client
-      .from('profiles')
-      .delete()
-      .eq('user_id', userId);
-    if (profilesErr) {
-      throw classifySupabaseError('Failed to delete user profile', profilesErr);
-    }
+      const { error: profilesErr } = await this.client
+        .from('profiles')
+        .delete()
+        .eq('user_id', userId);
+      if (profilesErr) {
+        throw classifySupabaseError('Failed to delete user profile', profilesErr);
+      }
+    });
   }
 
   async finalizeUserDeletion(userId: string): Promise<void> {
-    // Defense-in-depth: confirm zero owned child rows remain before releasing the username
-    const tablesToVerify = [
-      'quiz_attempts',
-      'quiz_usage',
-      'quizzes',
-      'generation_usage',
-      'notes',
-      'groups',
-      'formatting_files',
-      'formatting_profiles',
-      'uploads',
-      'profiles',
-      'sessions',
-    ] as const;
+    return this.runAuthQuery('Failed to finalize account deletion', async () => {
+      // Defense-in-depth: confirm zero owned child rows remain before releasing the username
+      const tablesToVerify = [
+        'quiz_attempts',
+        'quiz_usage',
+        'quizzes',
+        'generation_usage',
+        'notes',
+        'groups',
+        'formatting_files',
+        'formatting_profiles',
+        'uploads',
+        'profiles',
+        'sessions',
+      ] as const;
 
-    for (const table of tablesToVerify) {
-      const { count, error } = await this.client
-        .from(table)
-        .select('*', { count: 'exact', head: true })
-        .eq('user_id', userId);
+      for (const table of tablesToVerify) {
+        const { count, error } = await this.client
+          .from(table)
+          .select('*', { count: 'exact', head: true })
+          .eq('user_id', userId);
 
-      if (error) {
-        if (table === 'quiz_usage' && (error.code === '42P01' || error.code === 'PGRST205')) {
-          continue;
+        if (error) {
+          if (table === 'quiz_usage' && (error.code === '42P01' || error.code === 'PGRST205')) {
+            continue;
+          }
+          throw classifySupabaseError(`Failed to verify cleanup for ${table}`, error);
         }
-        throw classifySupabaseError(`Failed to verify cleanup for ${table}`, error);
+        if ((count ?? 0) > 0) {
+          throw new Error(`Owned rows still remain in ${table}; username not released.`);
+        }
       }
-      if ((count ?? 0) > 0) {
-        throw new Error(`Owned rows still remain in ${table}; username not released.`);
+
+      const { error: delUserErr } = await this.client
+        .from('users')
+        .delete()
+        .eq('id', userId)
+        .eq('deletion_status', 'pending_deletion');
+
+      if (delUserErr) {
+        throw classifySupabaseError('Failed to finalize account deletion', delUserErr);
       }
-    }
-
-    const { error: delUserErr } = await this.client
-      .from('users')
-      .delete()
-      .eq('id', userId)
-      .eq('deletion_status', 'pending_deletion');
-
-    if (delUserErr) {
-      throw classifySupabaseError('Failed to finalize account deletion', delUserErr);
-    }
+    });
   }
 
   private isMissingAdminMigration(err: { code?: string; message?: string } | null | undefined): boolean {
@@ -452,42 +476,46 @@ export class SupabaseAuthRepository implements AuthRepository {
     username: string;
     passwordHash: string;
   }): Promise<boolean> {
-    const { error } = await this.client.from('admin_credentials').insert({
-      username: input.username,
-      password_hash: input.passwordHash,
+    return this.runAuthQuery('Failed to initialize admin account', async () => {
+      const { error } = await this.client.from('admin_credentials').insert({
+        username: input.username,
+        password_hash: input.passwordHash,
+      });
+
+      if (error) {
+        if (error.code === '23505') {
+          return false;
+        }
+        if (this.isMissingAdminMigration(error)) {
+          throw this.missingAdminMigrationError();
+        }
+        throw classifySupabaseError('Failed to initialize admin account', error);
+      }
+
+      return true;
     });
-
-    if (error) {
-      if (error.code === '23505') {
-        return false;
-      }
-      if (this.isMissingAdminMigration(error)) {
-        throw this.missingAdminMigrationError();
-      }
-      throw classifySupabaseError('Failed to initialize admin account', error);
-    }
-
-    return true;
   }
 
   async updateAdminPasswordHash(input: {
     username: string;
     passwordHash: string;
   }): Promise<void> {
-    const { error } = await this.client.from('admin_credentials').upsert(
-      {
-        username: input.username,
-        password_hash: input.passwordHash,
-      },
-      { onConflict: 'username' }
-    );
+    return this.runAuthQuery('Failed to update admin password', async () => {
+      const { error } = await this.client.from('admin_credentials').upsert(
+        {
+          username: input.username,
+          password_hash: input.passwordHash,
+        },
+        { onConflict: 'username' }
+      );
 
-    if (error) {
-      if (this.isMissingAdminMigration(error)) {
-        throw this.missingAdminMigrationError();
+      if (error) {
+        if (this.isMissingAdminMigration(error)) {
+          throw this.missingAdminMigrationError();
+        }
+        throw classifySupabaseError('Failed to update admin password', error);
       }
-      throw classifySupabaseError('Failed to update admin password', error);
-    }
+    });
   }
 
   async createAdminSession(input: {
@@ -554,32 +582,40 @@ export class SupabaseAuthRepository implements AuthRepository {
   }
 
   async touchAdminSession(sessionId: string): Promise<void> {
-    await this.client
-      .from('admin_sessions')
-      .update({ last_seen_at: new Date().toISOString() })
-      .eq('id', sessionId);
+    try {
+      await this.client
+        .from('admin_sessions')
+        .update({ last_seen_at: new Date().toISOString() })
+        .eq('id', sessionId);
+    } catch {
+      // Non-critical session activity timestamp update
+    }
   }
 
   async revokeAdminSessionByTokenHash(tokenHash: string): Promise<void> {
-    const { error } = await this.client
-      .from('admin_sessions')
-      .delete()
-      .eq('token_hash', tokenHash);
-    if (error && !this.isMissingAdminMigration(error)) {
-      throw classifySupabaseError('Failed to revoke admin session', error);
-    }
+    return this.runAuthQuery('Failed to revoke admin session', async () => {
+      const { error } = await this.client
+        .from('admin_sessions')
+        .delete()
+        .eq('token_hash', tokenHash);
+      if (error && !this.isMissingAdminMigration(error)) {
+        throw classifySupabaseError('Failed to revoke admin session', error);
+      }
+    });
   }
 
   async revokeAllAdminSessions(username?: string): Promise<void> {
-    let query = this.client.from('admin_sessions').delete();
-    if (username) {
-      query = query.eq('username', username);
-    } else {
-      query = query.neq('username', '');
-    }
-    const { error } = await query;
-    if (error && !this.isMissingAdminMigration(error)) {
-      throw classifySupabaseError('Failed to revoke admin sessions', error);
-    }
+    return this.runAuthQuery('Failed to revoke admin sessions', async () => {
+      let query = this.client.from('admin_sessions').delete();
+      if (username) {
+        query = query.eq('username', username);
+      } else {
+        query = query.neq('username', '');
+      }
+      const { error } = await query;
+      if (error && !this.isMissingAdminMigration(error)) {
+        throw classifySupabaseError('Failed to revoke admin sessions', error);
+      }
+    });
   }
 }
