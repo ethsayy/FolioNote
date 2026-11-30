@@ -8,13 +8,41 @@
       "includeFiles": "node_modules/pdfjs-dist/legacy/build/**"
     }
   },
+  "headers": [
+    {
+      "source": "/manifest.(json|webmanifest)",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "application/manifest+json; charset=utf-8"
+        },
+        {
+          "key": "Access-Control-Allow-Origin",
+          "value": "*"
+        }
+      ]
+    },
+    {
+      "source": "/.well-known/assetlinks.json",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "application/json; charset=utf-8"
+        },
+        {
+          "key": "Access-Control-Allow-Origin",
+          "value": "*"
+        }
+      ]
+    }
+  ],
   "rewrites": [
     {
       "source": "/api/(.*)",
       "destination": "/api/index"
     },
     {
-      "source": "/((?!api/|assets/|manifest\\.json|app-icon\\.jpg|\\.well-known/).*)",
+      "source": "/((?!api/|assets/|manifest\\.|app-icon|pwa-|apple-touch-icon|favicon|\\.well-known/).*)",
       "destination": "/index.html"
     }
   ]
