@@ -184,6 +184,7 @@ export function QuizConfigDialog({
       onClose();
       navigate(`/quizzes/${response.quiz.id}`);
     } catch (err) {
+      idempotencyKeyRef.current = null;
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to generate quiz right now. Please try again.'
       );

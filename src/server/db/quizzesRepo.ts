@@ -214,6 +214,16 @@ export class LocalDevQuizzesRepository implements QuizzesRepository {
           return { kind: 'replay', quizId: existing.quizId, quota };
         }
         if (existing.status === 'reserved') {
+          const ageMs = existing.createdAt ? now.getTime() - new Date(existing.createdAt).getTime() : 0;
+          if (ageMs > 90_000) {
+            existing.createdAt = now.toISOString();
+            this.persist();
+            return {
+              kind: 'reserved',
+              reservationId: existing.id,
+              quota,
+            };
+          }
           return { kind: 'in_progress', quota };
         }
         if (existing.status === 'released') {
@@ -478,7 +488,7 @@ export class SupabaseQuizzesRepository implements QuizzesRepository {
   // In-memory idempotency/reservation fallback only when migration 0004 hasn't been applied yet
   private readonly fallbackReservations = new Map<
     string,
-    { userId: string; dateKey: string; idempotencyKey: string; status: 'reserved' | 'succeeded' | 'released'; quizId: string | null }
+    { userId: string; dateKey: string; idempotencyKey: string; status: 'reserved' | 'succeeded' | 'released'; quizId: string | null; createdAt?: number }
   >();
 
   constructor(supabaseUrl: string, serviceRoleKey: string) {
@@ -568,6 +578,15 @@ export class SupabaseQuizzesRepository implements QuizzesRepository {
             return { kind: 'replay', quizId: existing.quizId, quota };
           }
           if (existing.status === 'reserved') {
+            const ageMs = existing.createdAt ? now.getTime() - existing.createdAt : 0;
+            if (ageMs > 90_000) {
+              existing.createdAt = now.getTime();
+              return {
+                kind: 'reserved',
+                reservationId: key,
+                quota,
+              };
+            }
             return { kind: 'in_progress', quota };
           }
         }
@@ -580,6 +599,7 @@ export class SupabaseQuizzesRepository implements QuizzesRepository {
           idempotencyKey: input.idempotencyKey,
           status: 'reserved',
           quizId: null,
+          createdAt: now.getTime(),
         });
         return {
           kind: 'reserved',

@@ -60,19 +60,28 @@ BEGIN
     AND idempotency_key = p_idempotency_key
   LIMIT 1;
 
+  -- Stale reservations (>90s old) were orphaned by timeouts/crashes; exclude them from active count
   SELECT COUNT(*)::integer INTO v_active_count
   FROM public.quiz_usage
   WHERE user_id = p_user_id
     AND usage_date_utc = p_usage_date_utc
-    AND status IN ('reserved', 'succeeded');
+    AND (status = 'succeeded' OR (status = 'reserved' AND created_at >= (NOW() - INTERVAL '90 seconds')));
 
   IF v_existing.id IS NOT NULL THEN
     IF v_existing.status = 'succeeded' AND v_existing.quiz_id IS NOT NULL THEN
       RETURN QUERY SELECT 'replay'::text, v_existing.id, v_existing.quiz_id, v_active_count;
       RETURN;
     ELSIF v_existing.status = 'reserved' THEN
-      RETURN QUERY SELECT 'in_progress'::text, v_existing.id, NULL::uuid, v_active_count;
-      RETURN;
+      IF v_existing.created_at < (NOW() - INTERVAL '90 seconds') THEN
+        UPDATE public.quiz_usage
+        SET status = 'reserved', created_at = NOW(), quiz_id = NULL
+        WHERE id = v_existing.id;
+        RETURN QUERY SELECT 'reserved'::text, v_existing.id, NULL::uuid, v_active_count + 1;
+        RETURN;
+      ELSE
+        RETURN QUERY SELECT 'in_progress'::text, v_existing.id, NULL::uuid, v_active_count;
+        RETURN;
+      END IF;
     ELSIF v_existing.status = 'released' THEN
       IF v_active_count >= p_daily_limit THEN
         RETURN QUERY SELECT 'exhausted'::text, NULL::uuid, NULL::uuid, v_active_count;

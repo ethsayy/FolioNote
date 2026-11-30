@@ -4622,6 +4622,16 @@ var LocalDevQuizzesRepository = class {
           return { kind: "replay", quizId: existing.quizId, quota };
         }
         if (existing.status === "reserved") {
+          const ageMs = existing.createdAt ? now.getTime() - new Date(existing.createdAt).getTime() : 0;
+          if (ageMs > 9e4) {
+            existing.createdAt = now.toISOString();
+            this.persist();
+            return {
+              kind: "reserved",
+              reservationId: existing.id,
+              quota
+            };
+          }
           return { kind: "in_progress", quota };
         }
         if (existing.status === "released") {
@@ -4877,6 +4887,15 @@ var SupabaseQuizzesRepository = class {
             return { kind: "replay", quizId: existing.quizId, quota: quota2 };
           }
           if (existing.status === "reserved") {
+            const ageMs = existing.createdAt ? now.getTime() - existing.createdAt : 0;
+            if (ageMs > 9e4) {
+              existing.createdAt = now.getTime();
+              return {
+                kind: "reserved",
+                reservationId: key,
+                quota: quota2
+              };
+            }
             return { kind: "in_progress", quota: quota2 };
           }
         }
@@ -4888,7 +4907,8 @@ var SupabaseQuizzesRepository = class {
           dateKey,
           idempotencyKey: input.idempotencyKey,
           status: "reserved",
-          quizId: null
+          quizId: null,
+          createdAt: now.getTime()
         });
         return {
           kind: "reserved",
