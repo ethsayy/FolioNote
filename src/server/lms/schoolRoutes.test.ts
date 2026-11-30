@@ -1424,3 +1424,140 @@ test('Phase 7: many-to-many Notes group <-> Canvas course linking, isolation, an
   }
 });
 
+test('Connect returns 504 on Canvas upstream timeout and core-scope sync recovers cleanly after an interrupted run', async () => {
+  const fakeToken = '30046~fakeCanvasTokenTimeoutRecovery';
+  let simulateVerifyTimeout = true;
+
+  const env = await startTestApp({
+    fetchFn: async (input) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/v1/users/self') {
+        if (simulateVerifyTimeout) {
+          const abortErr = new Error('The operation was aborted');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        return jsonRes({ id: 404, name: 'Resilient Student' });
+      }
+      if (url.pathname === '/api/v1/courses') {
+        return jsonRes([
+          {
+            id: 901,
+            name: 'AP Chemistry',
+            course_code: 'CHEM-401',
+            workflow_state: 'available',
+            syllabus_body: '<p>Syllabus ready</p>',
+          },
+        ]);
+      }
+      if (url.pathname === '/api/v1/announcements') {
+        return jsonRes([]);
+      }
+      if (url.pathname === '/api/v1/courses/901/assignments') {
+        return jsonRes([
+          {
+            id: 9101,
+            name: 'Stoichiometry Lab',
+            due_at: '2026-10-15T23:59:00Z',
+            points_possible: 50,
+            submission_types: ['online_upload'],
+            submission: { workflow_state: 'unsubmitted' },
+          },
+        ]);
+      }
+      return jsonRes([]);
+    },
+  });
+
+  try {
+    const { cookie, userId } = await signupUser(env.baseUrl, 'timeout_recovery_user');
+
+    // 1. Upstream AbortError on verifyConnection surfaces cleanly as 504 without leaking the token
+    const timeoutRes = await fetch(`${env.baseUrl}/api/school/canvas/connect`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-requested-with': 'FolioNote',
+        cookie,
+      },
+      body: JSON.stringify({
+        institutionUrl: 'https://ucshs-lms.instructure.com',
+        accessToken: fakeToken,
+        acknowledgedSelfUseOnly: true,
+        runInitialSync: false,
+      }),
+    });
+    assert.equal(timeoutRes.status, 504);
+    const timeoutBody = await timeoutRes.text();
+    assert.equal(timeoutBody.includes(fakeToken), false);
+    const timeoutJson = JSON.parse(timeoutBody) as { error: string };
+    assert.match(timeoutJson.error, /took too long/i);
+
+    // 2. Valid connect with runInitialSync: false completes immediately and stores encrypted token
+    simulateVerifyTimeout = false;
+    const connectRes = await fetch(`${env.baseUrl}/api/school/canvas/connect`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-requested-with': 'FolioNote',
+        cookie,
+      },
+      body: JSON.stringify({
+        institutionUrl: 'https://ucshs-lms.instructure.com',
+        accessToken: fakeToken,
+        acknowledgedSelfUseOnly: true,
+        runInitialSync: false,
+      }),
+    });
+    assert.equal(connectRes.status, 201);
+    const connectJson = (await connectRes.json()) as {
+      connected: boolean;
+      connection: { id: string };
+      syncRun: unknown;
+    };
+    assert.equal(connectJson.connected, true);
+    assert.equal(connectJson.syncRun, null);
+
+    // 3. Simulate an interrupted previous serverless sync left in 'running' state
+    await env.schoolRepo.createSyncRun({
+      connectionId: connectJson.connection.id,
+      userId,
+    });
+
+    // Core-scope sync recovers cleanly from interrupted run, syncing courses and assignments without 409
+    const coreSyncRes = await fetch(`${env.baseUrl}/api/school/sync`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-requested-with': 'FolioNote',
+        cookie,
+      },
+      body: JSON.stringify({ scope: 'core' }),
+    });
+    assert.equal(coreSyncRes.status, 200);
+    const coreJson = (await coreSyncRes.json()) as {
+      syncRun: {
+        status: string;
+        resourceResults: {
+          courses: { status: string; count: number };
+          assignments: { status: string; count: number };
+          pages: { status: string };
+        };
+      };
+    };
+    assert.equal(coreJson.syncRun.status, 'partial');
+    assert.equal(coreJson.syncRun.resourceResults.courses.status, 'succeeded');
+    assert.equal(coreJson.syncRun.resourceResults.courses.count, 1);
+    assert.equal(coreJson.syncRun.resourceResults.assignments.status, 'succeeded');
+    assert.equal(coreJson.syncRun.resourceResults.assignments.count, 1);
+    assert.equal(coreJson.syncRun.resourceResults.pages.status, 'unavailable');
+
+    const syncedAssignments = await env.schoolRepo.listAssignmentsForUser(userId);
+    assert.equal(syncedAssignments.length, 1);
+    assert.equal(syncedAssignments[0].title, 'Stoichiometry Lab');
+  } finally {
+    await env.close();
+  }
+});
+
+

@@ -28,7 +28,7 @@ export interface CanvasHttpClientConfig {
   sleepFn?: SleepFn;
 }
 
-const DEFAULT_TIMEOUT_MS = 8_000;
+const DEFAULT_TIMEOUT_MS = 7_000;
 const DEFAULT_MAX_PAGES = 10;
 const DEFAULT_MAX_RECORDS = 500;
 const DEFAULT_MAX_JSON_BYTES = 5 * 1024 * 1024;
@@ -36,6 +36,7 @@ const DEFAULT_MAX_FILE_BYTES = 15 * 1024 * 1024;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_MAX_RETRY_AFTER_SECONDS = 5;
 const MAX_DOWNLOAD_REDIRECTS = 3;
+const VALIDATED_ORIGIN_CACHE_TTL_MS = 30_000;
 
 const defaultSleep: SleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -135,6 +136,10 @@ export class CanvasHttpClient {
   private readonly maxRetries: number;
   private readonly maxRetryAfterSeconds: number;
   private readonly sleepFn: SleepFn;
+  private readonly validatedOriginCache = new Map<
+    string,
+    { origin: string; expiresAt: number }
+  >();
 
   constructor(config: CanvasHttpClientConfig = {}) {
     this.fetchFn = config.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
@@ -155,10 +160,20 @@ export class CanvasHttpClient {
       throw new LmsProviderError('unauthorized', 'Canvas credential is missing.');
     }
 
+    const cacheKey = credentials.institutionOrigin.trim();
+    const cached = this.validatedOriginCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.origin;
+    }
+
     try {
       const validated = await validateCanvasBaseUrl(credentials.institutionOrigin, {
         allowedHosts: this.allowedHosts,
         resolveDns: this.dnsLookup,
+      });
+      this.validatedOriginCache.set(cacheKey, {
+        origin: validated.institutionOrigin,
+        expiresAt: Date.now() + VALIDATED_ORIGIN_CACHE_TTL_MS,
       });
       return validated.institutionOrigin;
     } catch (err) {
@@ -214,7 +229,7 @@ export class CanvasHttpClient {
         const isAbort =
           err instanceof Error &&
           (err.name === 'AbortError' || err.message.toLowerCase().includes('abort'));
-        if (attempt < this.maxRetries) {
+        if (!isAbort && attempt < this.maxRetries) {
           attempt += 1;
           await this.sleepFn(200 * attempt);
           continue;

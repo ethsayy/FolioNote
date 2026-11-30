@@ -60,11 +60,32 @@ import {
   buildSelfUserUrl,
 } from './canvasUrls.ts';
 
-const DEFAULT_PER_PAGE = 50;
-const MAX_PAGE_DETAIL_FETCHES = 25;
+const DEFAULT_PER_PAGE = 100;
+const MAX_PAGE_DETAIL_FETCHES = 20;
 const MAX_MODULE_ITEM_FALLBACK_FETCHES = 20;
+const PAGE_DETAIL_CONCURRENCY = 5;
+const MODULE_ITEM_CONCURRENCY = 4;
 const ANNOUNCEMENT_COURSE_CHUNK_SIZE = 15;
 const MAX_DOWNLOAD_CHECK_BYTES = 15 * 1024 * 1024;
+
+async function runWithBoundedConcurrency<T>(
+  items: ReadonlyArray<T>,
+  limit: number,
+  worker: (item: T, index: number) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let cursor = 0;
+  const count = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor;
+        cursor += 1;
+        await worker(items[idx], idx);
+      }
+    })
+  );
+}
 
 export interface CanvasProviderOptions extends CanvasHttpClientConfig {
   perPage?: number;
@@ -89,15 +110,7 @@ export class CanvasProvider implements LmsProvider {
     return mapCanvasUserSelf(data, origin);
   }
 
-  async listCourses(credentials: LmsConnectionCredentials): Promise<LmsCourse[]> {
-    const origin = await this.httpClient.assertValidOrigin(credentials);
-    const url = buildCoursesUrl(origin, this.perPage);
-    const rawCourses = await this.httpClient.getPaginated(
-      credentials,
-      url,
-      canvasCoursesResponseSchema
-    );
-
+  private mapAndDedupeCourses(rawCourses: Parameters<typeof mapCanvasCourse>[0][], origin: string): LmsCourse[] {
     const mapped: LmsCourse[] = [];
     const seen = new Set<string>();
     for (const raw of rawCourses) {
@@ -106,6 +119,29 @@ export class CanvasProvider implements LmsProvider {
       seen.add(course.canvasId);
       mapped.push(course);
     }
+    return mapped;
+  }
+
+  async listCourses(credentials: LmsConnectionCredentials): Promise<LmsCourse[]> {
+    const origin = await this.httpClient.assertValidOrigin(credentials);
+    const activeUrl = buildCoursesUrl(origin, this.perPage, { enrollmentState: 'active' });
+    let rawCourses = await this.httpClient.getPaginated(
+      credentials,
+      activeUrl,
+      canvasCoursesResponseSchema
+    );
+
+    let mapped = this.mapAndDedupeCourses(rawCourses, origin);
+    if (mapped.length === 0) {
+      const allUrl = buildCoursesUrl(origin, this.perPage);
+      rawCourses = await this.httpClient.getPaginated(
+        credentials,
+        allUrl,
+        canvasCoursesResponseSchema
+      );
+      mapped = this.mapAndDedupeCourses(rawCourses, origin);
+    }
+
     return mapped;
   }
 
@@ -144,45 +180,51 @@ export class CanvasProvider implements LmsProvider {
     );
 
     const seenModules = new Set<string>();
-    const mapped: LmsModule[] = [];
-    let fallbackFetchCount = 0;
-
-    for (let idx = 0; idx < rawModules.length; idx += 1) {
-      const rawModule = rawModules[idx];
+    const deduped: typeof rawModules = [];
+    for (const rawModule of rawModules) {
       if (seenModules.has(rawModule.id)) continue;
       seenModules.add(rawModule.id);
-
-      let rawItems: RawCanvasModuleItem[] = rawModule.items ?? [];
-      const expectedCount = rawModule.items_count ?? 0;
-      const needsExplicitItemsFetch =
-        fallbackFetchCount < MAX_MODULE_ITEM_FALLBACK_FETCHES &&
-        expectedCount > rawItems.length &&
-        (rawModule.items === undefined || rawModule.items === null || rawItems.length === 0);
-
-      if (needsExplicitItemsFetch) {
-        fallbackFetchCount += 1;
-        try {
-          const itemsUrl = buildModuleItemsUrl(origin, courseId, rawModule.id, this.perPage);
-          rawItems = await this.httpClient.getPaginated(
-            credentials,
-            itemsUrl,
-            canvasModuleItemsResponseSchema
-          );
-        } catch (err) {
-          // If module items endpoint is unavailable or hidden, keep module metadata cleanly
-          if (
-            !(err instanceof LmsProviderError) ||
-            (err.kind !== 'forbidden' && err.kind !== 'not_found')
-          ) {
-            throw err;
-          }
-        }
-      }
-
-      mapped.push(mapCanvasModule(rawModule, rawItems, courseId, origin, idx + 1));
+      deduped.push(rawModule);
     }
 
-    return mapped;
+    const itemsByIndex: RawCanvasModuleItem[][] = deduped.map((m) => m.items ?? []);
+    const fallbackIndices: number[] = [];
+    for (let idx = 0; idx < deduped.length; idx += 1) {
+      const rawModule = deduped[idx];
+      const inlineItems = itemsByIndex[idx];
+      const expectedCount = rawModule.items_count ?? 0;
+      const needsExplicitItemsFetch =
+        fallbackIndices.length < MAX_MODULE_ITEM_FALLBACK_FETCHES &&
+        expectedCount > inlineItems.length &&
+        (rawModule.items === undefined || rawModule.items === null || inlineItems.length === 0);
+      if (needsExplicitItemsFetch) {
+        fallbackIndices.push(idx);
+      }
+    }
+
+    await runWithBoundedConcurrency(fallbackIndices, MODULE_ITEM_CONCURRENCY, async (idx) => {
+      const rawModule = deduped[idx];
+      try {
+        const itemsUrl = buildModuleItemsUrl(origin, courseId, rawModule.id, this.perPage);
+        itemsByIndex[idx] = await this.httpClient.getPaginated(
+          credentials,
+          itemsUrl,
+          canvasModuleItemsResponseSchema
+        );
+      } catch (err) {
+        // If module items endpoint is unavailable or hidden, keep module metadata cleanly
+        if (
+          !(err instanceof LmsProviderError) ||
+          (err.kind !== 'forbidden' && err.kind !== 'not_found')
+        ) {
+          throw err;
+        }
+      }
+    });
+
+    return deduped.map((rawModule, idx) =>
+      mapCanvasModule(rawModule, itemsByIndex[idx], courseId, origin, idx + 1)
+    );
   }
 
   async listPages(
@@ -197,45 +239,49 @@ export class CanvasProvider implements LmsProvider {
       canvasPagesResponseSchema
     );
 
-    const mapped: LmsPage[] = [];
     const seenSlugs = new Set<string>();
-    let detailFetchCount = 0;
-
+    const deduped: typeof rawPages = [];
     for (const rawPage of rawPages) {
       const slug = rawPage.url.trim();
       if (!slug || seenSlugs.has(slug)) continue;
       seenSlugs.add(slug);
-
-      let fullPage = rawPage;
-      if (
-        fullPage.body === undefined &&
-        !fullPage.locked_for_user &&
-        detailFetchCount < MAX_PAGE_DETAIL_FETCHES
-      ) {
-        detailFetchCount += 1;
-        try {
-          const detailUrl = buildPageDetailUrl(origin, courseId, slug);
-          const { data } = await this.httpClient.getJson(
-            credentials,
-            detailUrl,
-            canvasPageSchema
-          );
-          fullPage = data;
-        } catch (err) {
-          // Individual locked/removed pages should not fail the rest of the course's pages
-          if (
-            !(err instanceof LmsProviderError) ||
-            (err.kind !== 'forbidden' && err.kind !== 'not_found')
-          ) {
-            throw err;
-          }
-        }
-      }
-
-      mapped.push(mapCanvasPage(fullPage, courseId, origin));
+      deduped.push(rawPage);
     }
 
-    return mapped;
+    const detailIndices: number[] = [];
+    for (let idx = 0; idx < deduped.length; idx += 1) {
+      const page = deduped[idx];
+      if (
+        page.body === undefined &&
+        !page.locked_for_user &&
+        detailIndices.length < MAX_PAGE_DETAIL_FETCHES
+      ) {
+        detailIndices.push(idx);
+      }
+    }
+
+    await runWithBoundedConcurrency(detailIndices, PAGE_DETAIL_CONCURRENCY, async (idx) => {
+      const slug = deduped[idx].url.trim();
+      try {
+        const detailUrl = buildPageDetailUrl(origin, courseId, slug);
+        const { data } = await this.httpClient.getJson(
+          credentials,
+          detailUrl,
+          canvasPageSchema
+        );
+        deduped[idx] = data;
+      } catch (err) {
+        // Individual locked/removed pages should not fail the rest of the course's pages
+        if (
+          !(err instanceof LmsProviderError) ||
+          (err.kind !== 'forbidden' && err.kind !== 'not_found')
+        ) {
+          throw err;
+        }
+      }
+    });
+
+    return deduped.map((fullPage) => mapCanvasPage(fullPage, courseId, origin));
   }
 
   async listFiles(
@@ -244,32 +290,36 @@ export class CanvasProvider implements LmsProvider {
   ): Promise<LmsFile[]> {
     const origin = await this.httpClient.assertValidOrigin(credentials);
 
-    let folders: RawCanvasFolder[] = [];
-    try {
-      const foldersUrl = buildFoldersUrl(origin, courseId, 100);
-      folders = await this.httpClient.getPaginated(
-        credentials,
-        foldersUrl,
-        canvasFoldersResponseSchema
-      );
-    } catch (err) {
-      // Folder listing may be disabled by institution permissions; files still work without folder names
-      if (
-        !(err instanceof LmsProviderError) ||
-        (err.kind !== 'forbidden' && err.kind !== 'not_found')
-      ) {
-        throw err;
+    const foldersPromise = (async (): Promise<RawCanvasFolder[]> => {
+      try {
+        const foldersUrl = buildFoldersUrl(origin, courseId, 100);
+        return await this.httpClient.getPaginated(
+          credentials,
+          foldersUrl,
+          canvasFoldersResponseSchema
+        );
+      } catch (err) {
+        // Folder listing may be disabled by institution permissions; files still work without folder names
+        if (
+          !(err instanceof LmsProviderError) ||
+          (err.kind !== 'forbidden' && err.kind !== 'not_found')
+        ) {
+          throw err;
+        }
+        return [];
       }
-    }
+    })();
 
-    const folderLookup = buildFolderPathLookup(folders);
     const filesUrl = buildFilesUrl(origin, courseId, this.perPage);
-    const rawFiles = await this.httpClient.getPaginated(
+    const filesPromise = this.httpClient.getPaginated(
       credentials,
       filesUrl,
       canvasFilesResponseSchema
     );
 
+    const [folders, rawFiles] = await Promise.all([foldersPromise, filesPromise]);
+
+    const folderLookup = buildFolderPathLookup(folders);
     const seen = new Set<string>();
     const mapped: LmsFile[] = [];
     for (const rawFile of rawFiles) {

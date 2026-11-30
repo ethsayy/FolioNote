@@ -33,9 +33,16 @@ export function buildSelfUserUrl(institutionOrigin: string): string {
   return `${institutionOrigin}/api/v1/users/self`;
 }
 
-export function buildCoursesUrl(institutionOrigin: string, perPage = 50): string {
+export function buildCoursesUrl(
+  institutionOrigin: string,
+  perPage = 50,
+  options?: { enrollmentState?: 'active' }
+): string {
   const url = new URL(`${institutionOrigin}/api/v1/courses`);
   url.searchParams.set('per_page', String(normalizePerPage(perPage)));
+  if (options?.enrollmentState) {
+    url.searchParams.set('enrollment_state', options.enrollmentState);
+  }
   url.searchParams.append('include[]', 'term');
   url.searchParams.append('include[]', 'sections');
   url.searchParams.append('include[]', 'course_image');

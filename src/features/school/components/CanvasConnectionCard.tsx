@@ -9,6 +9,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { formatSchoolDateTime } from '../../../shared/schoolFormatters';
+import { ApiError } from '../../../lib/api';
 import { Button } from '../../../components/ui/Button';
 import { Card, CardDescription, CardTitle } from '../../../components/ui/Card';
 import {
@@ -74,6 +75,7 @@ export function CanvasConnectionCard({
   const [accessToken, setAccessToken] = useState('');
   const [acknowledgedSelfUseOnly, setAcknowledgedSelfUseOnly] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [connectPhase, setConnectPhase] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [showReconnectForm, setShowReconnectForm] = useState(false);
@@ -127,32 +129,66 @@ export function CanvasConnectionCard({
     }
 
     setConnecting(true);
+    setConnectPhase('Verifying & connecting…');
+    let accountConnected = false;
     try {
-      const result = await connectCanvasManual({
+      await connectCanvasManual({
         institutionUrl: urlToSubmit,
         accessToken: tokenToSubmit,
         acknowledgedSelfUseOnly: true,
-        runInitialSync: true,
+        runInitialSync: false,
       });
-
+      accountConnected = true;
       setShowReconnectForm(false);
       setAcknowledgedSelfUseOnly(false);
 
-      if (result.syncRun?.status === 'partial') {
-        setStatusNotice(
-          'Canvas connected. Most course materials synced, with partial permissions on some resources.'
-        );
-      } else {
-        setStatusNotice('Canvas connected and initial read-only sync completed.');
+      setConnectPhase('Syncing courses & materials…');
+      try {
+        const syncResult = await syncSchoolData({ scope: 'full' });
+        if (syncResult.syncRun?.status === 'partial') {
+          setStatusNotice(
+            'Canvas connected. Most course materials synced, with partial permissions on some resources.'
+          );
+        } else {
+          setStatusNotice('Canvas connected and initial read-only sync completed.');
+        }
+      } catch (syncErr) {
+        if (syncErr instanceof ApiError && syncErr.status === 504) {
+          setConnectPhase('Syncing courses & assignments…');
+          try {
+            await syncSchoolData({ scope: 'core' });
+            setStatusNotice(
+              'Canvas connected! Your courses, syllabus, announcements, and assignments synced. Use Refresh Canvas data to load remaining modules, pages, and files.'
+            );
+          } catch (coreErr) {
+            setStatusNotice(
+              'Canvas account connected! Initial sync did not complete yet—use Refresh Canvas data above to load your courses.'
+            );
+            setErrorMessage(
+              coreErr instanceof Error ? coreErr.message : 'Unable to complete initial sync.'
+            );
+          }
+        } else {
+          setStatusNotice(
+            'Canvas account connected! Use Refresh Canvas data above to finish syncing your courses.'
+          );
+          setErrorMessage(
+            syncErr instanceof Error ? syncErr.message : 'Unable to complete initial sync.'
+          );
+        }
       }
 
       await onUpdated();
     } catch (err) {
+      if (accountConnected) {
+        await onUpdated();
+      }
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to connect to Canvas right now.'
       );
     } finally {
       setConnecting(false);
+      setConnectPhase(null);
     }
   };
 
@@ -161,7 +197,7 @@ export function CanvasConnectionCard({
     setStatusNotice(null);
     setSyncing(true);
     try {
-      const result = await syncSchoolData();
+      const result = await syncSchoolData({ scope: 'full' });
       if (result.syncRun?.status === 'partial') {
         setStatusNotice(
           'Refresh completed with limited access to one or more resource categories.'
@@ -175,6 +211,22 @@ export function CanvasConnectionCard({
       }
       await onUpdated();
     } catch (err) {
+      if (err instanceof ApiError && err.status === 504) {
+        try {
+          await syncSchoolData({ scope: 'core' });
+          setStatusNotice(
+            'Courses, syllabus, announcements, and assignments refreshed. Some detailed course materials skipped the server timeout.'
+          );
+          await onUpdated();
+          return;
+        } catch (coreErr) {
+          setErrorMessage(
+            coreErr instanceof Error ? coreErr.message : 'Canvas refresh failed. Cached data was preserved.'
+          );
+          await onUpdated();
+          return;
+        }
+      }
       setErrorMessage(
         err instanceof Error ? err.message : 'Canvas refresh failed. Cached data was preserved.'
       );
@@ -325,7 +377,7 @@ export function CanvasConnectionCard({
             ) : (
               <KeyRound className="h-4 w-4" aria-hidden="true" />
             )}
-            <span>{connecting ? 'Connecting & syncing…' : 'Connect Canvas & sync'}</span>
+            <span>{connecting ? (connectPhase ?? 'Connecting & syncing…') : 'Connect Canvas & sync'}</span>
           </Button>
           {showReconnectForm ? (
             <Button

@@ -558,3 +558,89 @@ test('CanvasProvider.fetchFileBytes enforces file lock state, byte limits, and s
     (err: unknown) => err instanceof LmsProviderError && err.kind === 'file_too_large'
   );
 });
+
+test('CanvasProvider fails fast on AbortError timeouts without retry amplification, prioritizes active courses with fallback, and fetches pages concurrently', async () => {
+  // 1. Timeout fails in a single attempt even when maxRetries > 0
+  let timeoutAttempts = 0;
+  const timeoutProvider = new CanvasProvider({
+    dnsLookup: PUBLIC_DNS,
+    sleepFn: NO_SLEEP,
+    maxRetries: 2,
+    fetchFn: async () => {
+      timeoutAttempts += 1;
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'AbortError';
+      throw err;
+    },
+  });
+  await assert.rejects(
+    () => timeoutProvider.verifyConnection(FAKE_CREDENTIALS),
+    (err: unknown) => err instanceof LmsProviderError && err.kind === 'timeout'
+  );
+  assert.equal(timeoutAttempts, 1);
+
+  // 2. Active enrollment filter queries enrollment_state=active first and falls back cleanly if empty
+  const seenCourseQueries: string[] = [];
+  const fallbackProvider = new CanvasProvider({
+    dnsLookup: PUBLIC_DNS,
+    sleepFn: NO_SLEEP,
+    fetchFn: async (input) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/v1/courses') {
+        seenCourseQueries.push(url.search);
+        if (url.searchParams.get('enrollment_state') === 'active') {
+          return jsonResponse([]);
+        }
+        return jsonResponse([
+          { id: 810, name: 'Concluded Course', workflow_state: 'completed' },
+        ]);
+      }
+      return jsonResponse({ message: 'Not found' }, { status: 404 });
+    },
+  });
+  const fallbackCourses = await fallbackProvider.listCourses(FAKE_CREDENTIALS);
+  assert.equal(fallbackCourses.length, 1);
+  assert.equal(fallbackCourses[0].canvasId, '810');
+  assert.equal(seenCourseQueries.length, 2);
+  assert.match(seenCourseQueries[0], /enrollment_state=active/);
+  assert.equal(seenCourseQueries[1].includes('enrollment_state=active'), false);
+
+  // 3. listPages fetches multiple unlocked page bodies safely
+  const pageSlugs = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'];
+  const pagesProvider = new CanvasProvider({
+    dnsLookup: PUBLIC_DNS,
+    sleepFn: NO_SLEEP,
+    fetchFn: async (input) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/v1/courses/50/pages' && url.searchParams.has('per_page')) {
+        return jsonResponse(
+          pageSlugs.map((slug, idx) => ({
+            page_id: 900 + idx,
+            url: slug,
+            title: `Page ${slug}`,
+            published: true,
+          }))
+        );
+      }
+      const detailMatch = url.pathname.match(/^\/api\/v1\/courses\/50\/pages\/([^/]+)$/);
+      if (detailMatch) {
+        const slug = detailMatch[1];
+        return jsonResponse({
+          page_id: 900,
+          url: slug,
+          title: `Page ${slug}`,
+          body: `<p>Body for ${slug}</p>`,
+        });
+      }
+      return jsonResponse({ message: 'Not found' }, { status: 404 });
+    },
+  });
+  const pages = await pagesProvider.listPages(FAKE_CREDENTIALS, '50');
+  assert.equal(pages.length, 6);
+  for (const slug of pageSlugs) {
+    const match = pages.find((p) => p.urlSlug === slug);
+    assert.ok(match);
+    assert.match(match.bodyHtmlSanitized ?? '', new RegExp(`Body for ${slug}`));
+  }
+});
+

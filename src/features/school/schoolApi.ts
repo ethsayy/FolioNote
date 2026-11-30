@@ -52,9 +52,12 @@ export function connectCanvasManual(
   });
 }
 
-export function syncSchoolData(): Promise<SchoolSyncResponse> {
+export function syncSchoolData(options?: {
+  scope?: 'full' | 'core';
+}): Promise<SchoolSyncResponse> {
   return apiRequest<SchoolSyncResponse>('/api/school/sync', {
     method: 'POST',
+    body: options?.scope ? JSON.stringify({ scope: options.scope }) : undefined,
   });
 }
 

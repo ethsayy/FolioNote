@@ -17,6 +17,16 @@ export class ApiError extends Error {
   }
 }
 
+function getTimeoutMessage(path: string): string {
+  if (path.includes('/api/quizzes')) {
+    return 'The server request timed out (504). Try 5–10 questions or retry in a moment.';
+  }
+  if (path.includes('/api/school/')) {
+    return 'The Canvas server request timed out (504). Your school Canvas server took too long to respond—please retry in a moment.';
+  }
+  return 'The server request timed out (504). Please retry in a moment.';
+}
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit = {}
@@ -70,7 +80,7 @@ export async function apiRequest<T>(
       payload && typeof payload.error === 'string'
         ? payload.error
         : response.status === 504
-          ? 'The server request timed out (504). Try 5–10 questions or retry in a moment.'
+          ? getTimeoutMessage(path)
           : `Request failed (${response.status}). Please try again.`;
     throw new ApiError(
       message,

@@ -7,6 +7,7 @@ import {
   requestAssignmentEstimateSchema,
   schoolAiPreferencesSchema,
   studentEstimateOverrideSchema,
+  triggerSchoolSyncSchema,
   type SchoolConnectionCapabilities,
 } from '../../shared/schemas';
 import {
@@ -251,6 +252,13 @@ export function createSchoolRouter(
               res.status(400).json({ error: err.message });
               return;
             }
+            if (err.kind === 'timeout') {
+              res.status(504).json({
+                error:
+                  'Your Canvas server took too long to verify your token. Confirm your school Canvas URL is reachable and try again.',
+              });
+              return;
+            }
             res.status(502).json({ error: err.message });
             return;
           }
@@ -327,6 +335,14 @@ export function createSchoolRouter(
           throw err;
         }
 
+        const parsedSyncBody = triggerSchoolSyncSchema.safeParse(req.body ?? {});
+        if (!parsedSyncBody.success) {
+          res.status(400).json({
+            error: parsedSyncBody.error.issues[0]?.message ?? 'Invalid sync options.',
+          });
+          return;
+        }
+
         const connection = await schoolRepo.getConnectionWithSecretForUser(userId, 'canvas');
         if (!connection || connection.connectionStatus === 'disconnected') {
           res.status(404).json({
@@ -342,6 +358,7 @@ export function createSchoolRouter(
             provider,
             connection,
             encryptionKey: config.canvasTokenEncryptionKey,
+            scope: parsedSyncBody.data.scope,
           });
         } catch (err) {
           if (err instanceof SyncAlreadyRunningError) {

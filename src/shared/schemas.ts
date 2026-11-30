@@ -733,6 +733,15 @@ export const canvasManualConnectSchema = z.object({
 
 export type CanvasManualConnectRequest = z.infer<typeof canvasManualConnectSchema>;
 
+export const triggerSchoolSyncSchema = z
+  .object({
+    scope: z.enum(['full', 'core']).optional().default('full'),
+  })
+  .optional()
+  .default({ scope: 'full' });
+
+export type TriggerSchoolSyncRequest = z.infer<typeof triggerSchoolSyncSchema>;
+
 export const disconnectSchoolSchema = z.object({
   purgeCache: z.boolean().default(true),
 });

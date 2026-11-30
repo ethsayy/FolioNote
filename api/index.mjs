@@ -13448,6 +13448,9 @@ var canvasManualConnectSchema = z2.object({
   }),
   runInitialSync: z2.boolean().optional().default(false)
 });
+var triggerSchoolSyncSchema = z2.object({
+  scope: z2.enum(["full", "core"]).optional().default("full")
+}).optional().default({ scope: "full" });
 var disconnectSchoolSchema = z2.object({
   purgeCache: z2.boolean().default(true)
 });
@@ -24876,9 +24879,12 @@ function normalizePerPage(perPage) {
 function buildSelfUserUrl(institutionOrigin) {
   return `${institutionOrigin}/api/v1/users/self`;
 }
-function buildCoursesUrl(institutionOrigin, perPage = 50) {
+function buildCoursesUrl(institutionOrigin, perPage = 50, options) {
   const url = new URL(`${institutionOrigin}/api/v1/courses`);
   url.searchParams.set("per_page", String(normalizePerPage(perPage)));
+  if (options?.enrollmentState) {
+    url.searchParams.set("enrollment_state", options.enrollmentState);
+  }
   url.searchParams.append("include[]", "term");
   url.searchParams.append("include[]", "sections");
   url.searchParams.append("include[]", "course_image");
@@ -24988,7 +24994,7 @@ function parseCanvasNextLink(linkHeader) {
 }
 
 // src/server/lms/providers/canvas/canvasHttpClient.ts
-var DEFAULT_TIMEOUT_MS = 8e3;
+var DEFAULT_TIMEOUT_MS = 7e3;
 var DEFAULT_MAX_PAGES = 10;
 var DEFAULT_MAX_RECORDS = 500;
 var DEFAULT_MAX_JSON_BYTES = 5 * 1024 * 1024;
@@ -24996,6 +25002,7 @@ var DEFAULT_MAX_FILE_BYTES = 15 * 1024 * 1024;
 var DEFAULT_MAX_RETRIES = 2;
 var DEFAULT_MAX_RETRY_AFTER_SECONDS = 5;
 var MAX_DOWNLOAD_REDIRECTS = 3;
+var VALIDATED_ORIGIN_CACHE_TTL_MS = 3e4;
 var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function parseRetryAfterSeconds(headerValue) {
   if (!headerValue) return null;
@@ -25060,6 +25067,7 @@ async function readBoundedBytes(response, maxBytes, tooLargeKind, secretsToRedac
 }
 var CanvasHttpClient = class {
   constructor(config = {}) {
+    this.validatedOriginCache = /* @__PURE__ */ new Map();
     this.fetchFn = config.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.dnsLookup = config.dnsLookup ?? defaultDnsLookup;
     this.allowedHosts = config.allowedHosts ?? [];
@@ -25076,10 +25084,19 @@ var CanvasHttpClient = class {
     if (!credentials.accessToken || !credentials.accessToken.trim()) {
       throw new LmsProviderError("unauthorized", "Canvas credential is missing.");
     }
+    const cacheKey = credentials.institutionOrigin.trim();
+    const cached = this.validatedOriginCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.origin;
+    }
     try {
       const validated = await validateCanvasBaseUrl(credentials.institutionOrigin, {
         allowedHosts: this.allowedHosts,
         resolveDns: this.dnsLookup
+      });
+      this.validatedOriginCache.set(cacheKey, {
+        origin: validated.institutionOrigin,
+        expiresAt: Date.now() + VALIDATED_ORIGIN_CACHE_TTL_MS
       });
       return validated.institutionOrigin;
     } catch (err) {
@@ -25119,7 +25136,7 @@ var CanvasHttpClient = class {
       } catch (err) {
         clearTimeout(timeoutHandle);
         const isAbort = err instanceof Error && (err.name === "AbortError" || err.message.toLowerCase().includes("abort"));
-        if (attempt < this.maxRetries) {
+        if (!isAbort && attempt < this.maxRetries) {
           attempt += 1;
           await this.sleepFn(200 * attempt);
           continue;
@@ -26052,11 +26069,27 @@ var canvasAnnouncementSchema = z4.object({
 var canvasAnnouncementsResponseSchema = z4.array(canvasAnnouncementSchema);
 
 // src/server/lms/providers/canvas/CanvasProvider.ts
-var DEFAULT_PER_PAGE = 50;
-var MAX_PAGE_DETAIL_FETCHES = 25;
+var DEFAULT_PER_PAGE = 100;
+var MAX_PAGE_DETAIL_FETCHES = 20;
 var MAX_MODULE_ITEM_FALLBACK_FETCHES = 20;
+var PAGE_DETAIL_CONCURRENCY = 5;
+var MODULE_ITEM_CONCURRENCY = 4;
 var ANNOUNCEMENT_COURSE_CHUNK_SIZE = 15;
 var MAX_DOWNLOAD_CHECK_BYTES = 15 * 1024 * 1024;
+async function runWithBoundedConcurrency(items, limit, worker) {
+  if (items.length === 0) return;
+  let cursor = 0;
+  const count = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor;
+        cursor += 1;
+        await worker(items[idx], idx);
+      }
+    })
+  );
+}
 var CanvasProvider = class {
   constructor(options = {}) {
     this.providerId = "canvas";
@@ -26070,14 +26103,7 @@ var CanvasProvider = class {
     const { data } = await this.httpClient.getJson(credentials, url, canvasUserSelfSchema);
     return mapCanvasUserSelf(data, origin);
   }
-  async listCourses(credentials) {
-    const origin = await this.httpClient.assertValidOrigin(credentials);
-    const url = buildCoursesUrl(origin, this.perPage);
-    const rawCourses = await this.httpClient.getPaginated(
-      credentials,
-      url,
-      canvasCoursesResponseSchema
-    );
+  mapAndDedupeCourses(rawCourses, origin) {
     const mapped = [];
     const seen = /* @__PURE__ */ new Set();
     for (const raw of rawCourses) {
@@ -26085,6 +26111,26 @@ var CanvasProvider = class {
       if (!course || seen.has(course.canvasId)) continue;
       seen.add(course.canvasId);
       mapped.push(course);
+    }
+    return mapped;
+  }
+  async listCourses(credentials) {
+    const origin = await this.httpClient.assertValidOrigin(credentials);
+    const activeUrl = buildCoursesUrl(origin, this.perPage, { enrollmentState: "active" });
+    let rawCourses = await this.httpClient.getPaginated(
+      credentials,
+      activeUrl,
+      canvasCoursesResponseSchema
+    );
+    let mapped = this.mapAndDedupeCourses(rawCourses, origin);
+    if (mapped.length === 0) {
+      const allUrl = buildCoursesUrl(origin, this.perPage);
+      rawCourses = await this.httpClient.getPaginated(
+        credentials,
+        allUrl,
+        canvasCoursesResponseSchema
+      );
+      mapped = this.mapAndDedupeCourses(rawCourses, origin);
     }
     return mapped;
   }
@@ -26114,33 +26160,41 @@ var CanvasProvider = class {
       canvasModulesResponseSchema
     );
     const seenModules = /* @__PURE__ */ new Set();
-    const mapped = [];
-    let fallbackFetchCount = 0;
-    for (let idx = 0; idx < rawModules.length; idx += 1) {
-      const rawModule = rawModules[idx];
+    const deduped = [];
+    for (const rawModule of rawModules) {
       if (seenModules.has(rawModule.id)) continue;
       seenModules.add(rawModule.id);
-      let rawItems = rawModule.items ?? [];
+      deduped.push(rawModule);
+    }
+    const itemsByIndex = deduped.map((m) => m.items ?? []);
+    const fallbackIndices = [];
+    for (let idx = 0; idx < deduped.length; idx += 1) {
+      const rawModule = deduped[idx];
+      const inlineItems = itemsByIndex[idx];
       const expectedCount = rawModule.items_count ?? 0;
-      const needsExplicitItemsFetch = fallbackFetchCount < MAX_MODULE_ITEM_FALLBACK_FETCHES && expectedCount > rawItems.length && (rawModule.items === void 0 || rawModule.items === null || rawItems.length === 0);
+      const needsExplicitItemsFetch = fallbackIndices.length < MAX_MODULE_ITEM_FALLBACK_FETCHES && expectedCount > inlineItems.length && (rawModule.items === void 0 || rawModule.items === null || inlineItems.length === 0);
       if (needsExplicitItemsFetch) {
-        fallbackFetchCount += 1;
-        try {
-          const itemsUrl = buildModuleItemsUrl(origin, courseId, rawModule.id, this.perPage);
-          rawItems = await this.httpClient.getPaginated(
-            credentials,
-            itemsUrl,
-            canvasModuleItemsResponseSchema
-          );
-        } catch (err) {
-          if (!(err instanceof LmsProviderError) || err.kind !== "forbidden" && err.kind !== "not_found") {
-            throw err;
-          }
+        fallbackIndices.push(idx);
+      }
+    }
+    await runWithBoundedConcurrency(fallbackIndices, MODULE_ITEM_CONCURRENCY, async (idx) => {
+      const rawModule = deduped[idx];
+      try {
+        const itemsUrl = buildModuleItemsUrl(origin, courseId, rawModule.id, this.perPage);
+        itemsByIndex[idx] = await this.httpClient.getPaginated(
+          credentials,
+          itemsUrl,
+          canvasModuleItemsResponseSchema
+        );
+      } catch (err) {
+        if (!(err instanceof LmsProviderError) || err.kind !== "forbidden" && err.kind !== "not_found") {
+          throw err;
         }
       }
-      mapped.push(mapCanvasModule(rawModule, rawItems, courseId, origin, idx + 1));
-    }
-    return mapped;
+    });
+    return deduped.map(
+      (rawModule, idx) => mapCanvasModule(rawModule, itemsByIndex[idx], courseId, origin, idx + 1)
+    );
   }
   async listPages(credentials, courseId) {
     const origin = await this.httpClient.assertValidOrigin(credentials);
@@ -26150,56 +26204,64 @@ var CanvasProvider = class {
       url,
       canvasPagesResponseSchema
     );
-    const mapped = [];
     const seenSlugs = /* @__PURE__ */ new Set();
-    let detailFetchCount = 0;
+    const deduped = [];
     for (const rawPage of rawPages) {
       const slug = rawPage.url.trim();
       if (!slug || seenSlugs.has(slug)) continue;
       seenSlugs.add(slug);
-      let fullPage = rawPage;
-      if (fullPage.body === void 0 && !fullPage.locked_for_user && detailFetchCount < MAX_PAGE_DETAIL_FETCHES) {
-        detailFetchCount += 1;
-        try {
-          const detailUrl = buildPageDetailUrl(origin, courseId, slug);
-          const { data } = await this.httpClient.getJson(
-            credentials,
-            detailUrl,
-            canvasPageSchema
-          );
-          fullPage = data;
-        } catch (err) {
-          if (!(err instanceof LmsProviderError) || err.kind !== "forbidden" && err.kind !== "not_found") {
-            throw err;
-          }
+      deduped.push(rawPage);
+    }
+    const detailIndices = [];
+    for (let idx = 0; idx < deduped.length; idx += 1) {
+      const page = deduped[idx];
+      if (page.body === void 0 && !page.locked_for_user && detailIndices.length < MAX_PAGE_DETAIL_FETCHES) {
+        detailIndices.push(idx);
+      }
+    }
+    await runWithBoundedConcurrency(detailIndices, PAGE_DETAIL_CONCURRENCY, async (idx) => {
+      const slug = deduped[idx].url.trim();
+      try {
+        const detailUrl = buildPageDetailUrl(origin, courseId, slug);
+        const { data } = await this.httpClient.getJson(
+          credentials,
+          detailUrl,
+          canvasPageSchema
+        );
+        deduped[idx] = data;
+      } catch (err) {
+        if (!(err instanceof LmsProviderError) || err.kind !== "forbidden" && err.kind !== "not_found") {
+          throw err;
         }
       }
-      mapped.push(mapCanvasPage(fullPage, courseId, origin));
-    }
-    return mapped;
+    });
+    return deduped.map((fullPage) => mapCanvasPage(fullPage, courseId, origin));
   }
   async listFiles(credentials, courseId) {
     const origin = await this.httpClient.assertValidOrigin(credentials);
-    let folders = [];
-    try {
-      const foldersUrl = buildFoldersUrl(origin, courseId, 100);
-      folders = await this.httpClient.getPaginated(
-        credentials,
-        foldersUrl,
-        canvasFoldersResponseSchema
-      );
-    } catch (err) {
-      if (!(err instanceof LmsProviderError) || err.kind !== "forbidden" && err.kind !== "not_found") {
-        throw err;
+    const foldersPromise = (async () => {
+      try {
+        const foldersUrl = buildFoldersUrl(origin, courseId, 100);
+        return await this.httpClient.getPaginated(
+          credentials,
+          foldersUrl,
+          canvasFoldersResponseSchema
+        );
+      } catch (err) {
+        if (!(err instanceof LmsProviderError) || err.kind !== "forbidden" && err.kind !== "not_found") {
+          throw err;
+        }
+        return [];
       }
-    }
-    const folderLookup = buildFolderPathLookup(folders);
+    })();
     const filesUrl = buildFilesUrl(origin, courseId, this.perPage);
-    const rawFiles = await this.httpClient.getPaginated(
+    const filesPromise = this.httpClient.getPaginated(
       credentials,
       filesUrl,
       canvasFilesResponseSchema
     );
+    const [folders, rawFiles] = await Promise.all([foldersPromise, filesPromise]);
+    const folderLookup = buildFolderPathLookup(folders);
     const seen = /* @__PURE__ */ new Set();
     const mapped = [];
     for (const rawFile of rawFiles) {
@@ -26320,8 +26382,10 @@ var SyncAlreadyRunningError = class extends Error {
     this.name = "SyncAlreadyRunningError";
   }
 };
-var STALE_RUNNING_SYNC_MS = 9e4;
-var COURSE_SYNC_CONCURRENCY = 2;
+var STALE_RUNNING_SYNC_MS = 45e3;
+var COURSE_SYNC_CONCURRENCY = 3;
+var ANNOUNCEMENT_UPSERT_CONCURRENCY = 4;
+var DEFAULT_SYNC_BUDGET_MS = 45e3;
 var inFlightSyncs = /* @__PURE__ */ new Map();
 function toPublicConnection2(stored) {
   return {
@@ -26389,6 +26453,15 @@ function classifyProviderFailure(err, secretsToRedact) {
         safeMessage: "Canvas host or response URL failed security validation."
       };
     }
+    if (err.kind === "timeout") {
+      return {
+        outcomeStatus: "failed",
+        kind: "timeout",
+        httpStatus: 504,
+        retryAfterSeconds: null,
+        safeMessage: "Canvas took too long to respond. Try refreshing again in a moment."
+      };
+    }
     return {
       outcomeStatus: "failed",
       kind: err.kind,
@@ -26443,7 +26516,14 @@ async function runWithConcurrency(items, limit, worker) {
   );
 }
 async function syncSchoolConnection(params) {
-  const { schoolRepo, provider, connection, encryptionKey } = params;
+  const {
+    schoolRepo,
+    provider,
+    connection,
+    encryptionKey,
+    scope = "full",
+    budgetMs = DEFAULT_SYNC_BUDGET_MS
+  } = params;
   const lockKey = `${connection.userId}:${connection.id}`;
   const existingPromise = inFlightSyncs.get(lockKey);
   if (existingPromise) {
@@ -26456,9 +26536,17 @@ async function syncSchoolConnection(params) {
   const latestRun = await schoolRepo.getLatestSyncRunForUser(connection.userId, connection.id);
   if (latestRun && latestRun.status === "running") {
     const startedMs = Date.parse(latestRun.startedAt);
-    if (!Number.isNaN(startedMs) && Date.now() - startedMs < STALE_RUNNING_SYNC_MS) {
+    const isFresh = !Number.isNaN(startedMs) && Date.now() - startedMs < STALE_RUNNING_SYNC_MS;
+    if (isFresh && scope !== "core") {
       throw new SyncAlreadyRunningError();
     }
+    await schoolRepo.completeSyncRun({
+      runId: latestRun.id,
+      userId: connection.userId,
+      status: "failed",
+      resourceResults: latestRun.resourceResults,
+      safeErrorSummary: "Previous sync did not finish before starting a new sync."
+    });
   }
   const execute = async () => {
     const startedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -26546,6 +26634,7 @@ async function syncSchoolConnection(params) {
       const modulesByCourseCanvasId = /* @__PURE__ */ new Map();
       const pagesByCourseCanvasId = /* @__PURE__ */ new Map();
       const announcementsByCourseCanvasId = /* @__PURE__ */ new Map();
+      const syncDeadlineMs = Date.now() + Math.max(1e3, budgetMs);
       if (syncedCourses.length > 0) {
         try {
           const allAnnouncements = await provider.listAnnouncements(
@@ -26557,7 +26646,7 @@ async function syncSchoolConnection(params) {
             list.push(item);
             announcementsByCourseCanvasId.set(item.courseCanvasId, list);
           }
-          for (const course of syncedCourses) {
+          await runWithConcurrency(syncedCourses, ANNOUNCEMENT_UPSERT_CONCURRENCY, async (course) => {
             const courseAnnouncements = announcementsByCourseCanvasId.get(course.canvasId) ?? [];
             await schoolRepo.upsertAnnouncements({
               connectionId: connection.id,
@@ -26567,7 +26656,7 @@ async function syncSchoolConnection(params) {
               markMissingRemoved: true,
               syncedAt
             });
-          }
+          });
           resourceResults.announcements = {
             status: "succeeded",
             count: allAnnouncements.length
@@ -26592,109 +26681,155 @@ async function syncSchoolConnection(params) {
       } else {
         resourceResults.announcements = { status: "succeeded", count: 0 };
       }
-      await runWithConcurrency(syncedCourses, COURSE_SYNC_CONCURRENCY, async (course) => {
+      const coursesToSync = [...syncedCourses].sort((a, b) => {
+        const score = (c) => {
+          const restricted = Boolean(c.providerData?.accessRestrictedByDate);
+          if (restricted) return 2;
+          if (c.workflowState === "available") return 0;
+          return 1;
+        };
+        return score(a) - score(b);
+      });
+      await runWithConcurrency(coursesToSync, COURSE_SYNC_CONCURRENCY, async (course) => {
         if (authRevoked) return;
-        try {
-          const assignments = await provider.listAssignments(credentials, course.canvasId);
-          await schoolRepo.upsertAssignments({
-            connectionId: connection.id,
-            userId: connection.userId,
-            courseId: course.id,
-            assignments,
-            markMissingRemoved: true,
-            syncedAt
-          });
+        if (Date.now() > syncDeadlineMs) {
+          const budgetMsg = "Sync time limit reached; click Refresh Canvas data to finish loading remaining courses.";
           resourceResults.assignments = mergeOutcome(resourceResults.assignments, {
-            status: "succeeded",
-            count: assignments.length
-          });
-        } catch (err) {
-          const failure = classifyProviderFailure(err, [accessToken]);
-          if (failure.kind === "unauthorized") authRevoked = true;
-          resourceResults.assignments = mergeOutcome(resourceResults.assignments, {
-            status: failure.outcomeStatus,
+            status: "unavailable",
             count: 0,
-            message: failure.safeMessage
+            message: budgetMsg
           });
+          if (scope === "full") {
+            for (const key of ["modules", "pages", "files", "externalLinks"]) {
+              resourceResults[key] = mergeOutcome(resourceResults[key], {
+                status: "unavailable",
+                count: 0,
+                message: budgetMsg
+              });
+            }
+          }
+          return;
         }
-        if (authRevoked) return;
+        const assignmentsTask = async () => {
+          try {
+            const assignments = await provider.listAssignments(credentials, course.canvasId);
+            await schoolRepo.upsertAssignments({
+              connectionId: connection.id,
+              userId: connection.userId,
+              courseId: course.id,
+              assignments,
+              markMissingRemoved: true,
+              syncedAt
+            });
+            resourceResults.assignments = mergeOutcome(resourceResults.assignments, {
+              status: "succeeded",
+              count: assignments.length
+            });
+          } catch (err) {
+            const failure = classifyProviderFailure(err, [accessToken]);
+            if (failure.kind === "unauthorized") authRevoked = true;
+            resourceResults.assignments = mergeOutcome(resourceResults.assignments, {
+              status: failure.outcomeStatus,
+              count: 0,
+              message: failure.safeMessage
+            });
+          }
+        };
+        if (scope === "core") {
+          await assignmentsTask();
+          const coreSkippedMsg = "Skipped during fast sync. Click Refresh Canvas data to load full course materials.";
+          for (const key of ["modules", "pages", "files", "externalLinks"]) {
+            resourceResults[key] = mergeOutcome(resourceResults[key], {
+              status: "unavailable",
+              count: 0,
+              message: coreSkippedMsg
+            });
+          }
+          return;
+        }
         let courseModules = [];
-        try {
-          courseModules = await provider.listModules(credentials, course.canvasId);
-          modulesByCourseCanvasId.set(course.canvasId, courseModules);
-          const flatItems = courseModules.flatMap((m) => m.items);
-          await schoolRepo.upsertModulesAndItems({
-            connectionId: connection.id,
-            userId: connection.userId,
-            courseId: course.id,
-            modules: courseModules,
-            items: flatItems,
-            markMissingRemoved: true,
-            syncedAt
-          });
-          resourceResults.modules = mergeOutcome(resourceResults.modules, {
-            status: "succeeded",
-            count: courseModules.length
-          });
-        } catch (err) {
-          const failure = classifyProviderFailure(err, [accessToken]);
-          if (failure.kind === "unauthorized") authRevoked = true;
-          resourceResults.modules = mergeOutcome(resourceResults.modules, {
-            status: failure.outcomeStatus,
-            count: 0,
-            message: failure.safeMessage
-          });
-        }
-        if (authRevoked) return;
         let coursePages = [];
-        try {
-          coursePages = await provider.listPages(credentials, course.canvasId);
-          pagesByCourseCanvasId.set(course.canvasId, coursePages);
-          await schoolRepo.upsertPages({
-            connectionId: connection.id,
-            userId: connection.userId,
-            courseId: course.id,
-            pages: coursePages,
-            markMissingRemoved: true,
-            syncedAt
-          });
-          resourceResults.pages = mergeOutcome(resourceResults.pages, {
-            status: "succeeded",
-            count: coursePages.length
-          });
-        } catch (err) {
-          const failure = classifyProviderFailure(err, [accessToken]);
-          if (failure.kind === "unauthorized") authRevoked = true;
-          resourceResults.pages = mergeOutcome(resourceResults.pages, {
-            status: failure.outcomeStatus,
-            count: 0,
-            message: failure.safeMessage
-          });
-        }
+        const modulesTask = async () => {
+          try {
+            courseModules = await provider.listModules(credentials, course.canvasId);
+            modulesByCourseCanvasId.set(course.canvasId, courseModules);
+            const flatItems = courseModules.flatMap((m) => m.items);
+            await schoolRepo.upsertModulesAndItems({
+              connectionId: connection.id,
+              userId: connection.userId,
+              courseId: course.id,
+              modules: courseModules,
+              items: flatItems,
+              markMissingRemoved: true,
+              syncedAt
+            });
+            resourceResults.modules = mergeOutcome(resourceResults.modules, {
+              status: "succeeded",
+              count: courseModules.length
+            });
+          } catch (err) {
+            const failure = classifyProviderFailure(err, [accessToken]);
+            if (failure.kind === "unauthorized") authRevoked = true;
+            resourceResults.modules = mergeOutcome(resourceResults.modules, {
+              status: failure.outcomeStatus,
+              count: 0,
+              message: failure.safeMessage
+            });
+          }
+        };
+        const pagesTask = async () => {
+          try {
+            coursePages = await provider.listPages(credentials, course.canvasId);
+            pagesByCourseCanvasId.set(course.canvasId, coursePages);
+            await schoolRepo.upsertPages({
+              connectionId: connection.id,
+              userId: connection.userId,
+              courseId: course.id,
+              pages: coursePages,
+              markMissingRemoved: true,
+              syncedAt
+            });
+            resourceResults.pages = mergeOutcome(resourceResults.pages, {
+              status: "succeeded",
+              count: coursePages.length
+            });
+          } catch (err) {
+            const failure = classifyProviderFailure(err, [accessToken]);
+            if (failure.kind === "unauthorized") authRevoked = true;
+            resourceResults.pages = mergeOutcome(resourceResults.pages, {
+              status: failure.outcomeStatus,
+              count: 0,
+              message: failure.safeMessage
+            });
+          }
+        };
+        const filesTask = async () => {
+          try {
+            const files = await provider.listFiles(credentials, course.canvasId);
+            await schoolRepo.upsertFiles({
+              connectionId: connection.id,
+              userId: connection.userId,
+              courseId: course.id,
+              files,
+              markMissingRemoved: true,
+              syncedAt
+            });
+            resourceResults.files = mergeOutcome(resourceResults.files, {
+              status: "succeeded",
+              count: files.length
+            });
+          } catch (err) {
+            const failure = classifyProviderFailure(err, [accessToken]);
+            if (failure.kind === "unauthorized") authRevoked = true;
+            resourceResults.files = mergeOutcome(resourceResults.files, {
+              status: failure.outcomeStatus,
+              count: 0,
+              message: failure.safeMessage
+            });
+          }
+        };
+        await Promise.all([assignmentsTask(), modulesTask(), pagesTask(), filesTask()]);
         if (authRevoked) return;
-        try {
-          const files = await provider.listFiles(credentials, course.canvasId);
-          await schoolRepo.upsertFiles({
-            connectionId: connection.id,
-            userId: connection.userId,
-            courseId: course.id,
-            files,
-            markMissingRemoved: true,
-            syncedAt
-          });
-          resourceResults.files = mergeOutcome(resourceResults.files, {
-            status: "succeeded",
-            count: files.length
-          });
-        } catch (err) {
-          const failure = classifyProviderFailure(err, [accessToken]);
-          if (failure.kind === "unauthorized") authRevoked = true;
-          resourceResults.files = mergeOutcome(resourceResults.files, {
-            status: failure.outcomeStatus,
-            count: 0,
-            message: failure.safeMessage
-          });
-        }
         try {
           const rawCourse = rawCourseByCanvasId.get(course.canvasId);
           const syllabus = rawCourse?.syllabusHtmlSanitized ? {
@@ -26991,6 +27126,12 @@ function createSchoolRouter(authRepo, schoolRepo, config, deps = {}) {
               res.status(400).json({ error: err.message });
               return;
             }
+            if (err.kind === "timeout") {
+              res.status(504).json({
+                error: "Your Canvas server took too long to verify your token. Confirm your school Canvas URL is reachable and try again."
+              });
+              return;
+            }
             res.status(502).json({ error: err.message });
             return;
           }
@@ -27060,6 +27201,13 @@ function createSchoolRouter(authRepo, schoolRepo, config, deps = {}) {
           }
           throw err;
         }
+        const parsedSyncBody = triggerSchoolSyncSchema.safeParse(req.body ?? {});
+        if (!parsedSyncBody.success) {
+          res.status(400).json({
+            error: parsedSyncBody.error.issues[0]?.message ?? "Invalid sync options."
+          });
+          return;
+        }
         const connection = await schoolRepo.getConnectionWithSecretForUser(userId, "canvas");
         if (!connection || connection.connectionStatus === "disconnected") {
           res.status(404).json({
@@ -27073,7 +27221,8 @@ function createSchoolRouter(authRepo, schoolRepo, config, deps = {}) {
             schoolRepo,
             provider,
             connection,
-            encryptionKey: config.canvasTokenEncryptionKey
+            encryptionKey: config.canvasTokenEncryptionKey,
+            scope: parsedSyncBody.data.scope
           });
         } catch (err) {
           if (err instanceof SyncAlreadyRunningError) {
