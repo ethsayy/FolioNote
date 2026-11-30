@@ -1,5 +1,6 @@
 import type { NotesRepository } from '../db/notesRepo';
 import type { QuizzesRepository } from '../db/quizzesRepo';
+import type { SchoolRepository } from '../db/schoolRepo';
 import type { AuthRepository } from '../db/types';
 import type { WorkspaceRepository } from '../db/workspaceRepo';
 
@@ -18,6 +19,7 @@ export interface ExecuteAccountDeletionInput {
   workspaceRepo: WorkspaceRepository;
   notesRepo: NotesRepository;
   quizzesRepo: QuizzesRepository;
+  schoolRepo?: SchoolRepository;
   maxAttempts?: number;
   retryDelayMs?: number;
 }
@@ -45,6 +47,7 @@ export async function executeAccountDeletion({
   workspaceRepo,
   notesRepo,
   quizzesRepo,
+  schoolRepo,
   maxAttempts = 3,
   retryDelayMs = 150,
 }: ExecuteAccountDeletionInput): Promise<void> {
@@ -58,6 +61,9 @@ export async function executeAccountDeletion({
 
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
+      if (schoolRepo) {
+        await schoolRepo.purgeUserSchoolData(userId);
+      }
       await quizzesRepo.purgeUserQuizzesData(userId);
       await notesRepo.purgeUserNotesData(userId);
       await workspaceRepo.purgeUserWorkspaceData(userId);

@@ -4,10 +4,12 @@ import {
   getAuthRepository,
   getNotesRepository,
   getQuizzesRepository,
+  getSchoolRepository,
   getWorkspaceRepository,
 } from './db';
 import type { NotesRepository } from './db/notesRepo';
 import type { QuizzesRepository } from './db/quizzesRepo';
+import type { SchoolRepository } from './db/schoolRepo';
 import { DatabaseConfigurationError } from './db/supabaseError';
 import type { AuthRepository } from './db/types';
 import type { WorkspaceRepository } from './db/workspaceRepo';
@@ -28,6 +30,7 @@ export interface CreateAppOptions {
   notesDeps?: NotesRouterDeps;
   quizzesRepo?: QuizzesRepository;
   quizzesDeps?: QuizzesRouterDeps;
+  schoolRepo?: SchoolRepository;
   config?: ServerConfig;
 }
 
@@ -37,6 +40,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const workspaceRepo = options.workspaceRepo ?? getWorkspaceRepository();
   const notesRepo = options.notesRepo ?? getNotesRepository();
   const quizzesRepo = options.quizzesRepo ?? getQuizzesRepository();
+  const schoolRepo = options.schoolRepo ?? getSchoolRepository();
 
   const app = express();
   app.set('trust proxy', 1);
@@ -77,6 +81,7 @@ export function createApp(options: CreateAppOptions = {}) {
       workspaceRepo,
       notesRepo,
       quizzesRepo,
+      schoolRepo,
       ...options.authDeps,
     })
   );

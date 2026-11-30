@@ -16,6 +16,12 @@ const envSchema = z.object({
   ADMIN_USERNAME: z.string().optional().default('admin'),
   ADMIN_PASSWORD: z.string().optional().default(''),
   ALLOW_LOCAL_DEV_STORE: z.string().optional().default('false'),
+  CANVAS_MANUAL_TOKEN_ENABLED: z.string().optional().default('false'),
+  CANVAS_TOKEN_ENCRYPTION_KEY: z.string().optional().default(''),
+  CANVAS_ALLOWED_HOSTS: z.string().optional().default(''),
+  CANVAS_OAUTH_CLIENT_ID: z.string().optional().default(''),
+  CANVAS_OAUTH_CLIENT_SECRET: z.string().optional().default(''),
+  CANVAS_OAUTH_REDIRECT_URI: z.string().optional().default(''),
 });
 
 export interface ServerConfig {
@@ -33,6 +39,13 @@ export interface ServerConfig {
   adminUsername: string;
   adminPassword: string;
   backendMode: 'supabase' | 'local-dev';
+  canvasManualTokenEnabled: boolean;
+  canvasTokenEncryptionKey: string;
+  canvasAllowedHosts: string[];
+  canvasOauthClientId: string;
+  canvasOauthClientSecret: string;
+  canvasOauthRedirectUri: string;
+  canvasOauthConfigured: boolean;
 }
 
 let cachedConfig: ServerConfig | null = null;
@@ -47,6 +60,26 @@ function stripWrappingQuotes(value: string): string {
     return trimmed.slice(1, -1).trim();
   }
   return trimmed;
+}
+
+function parseBooleanFlag(rawValue: string | undefined, defaultValue = false): boolean {
+  if (!rawValue) return defaultValue;
+  const cleaned = stripWrappingQuotes(rawValue).toLowerCase();
+  if (cleaned === 'true' || cleaned === '1' || cleaned === 'yes') return true;
+  if (cleaned === 'false' || cleaned === '0' || cleaned === 'no') return false;
+  return defaultValue;
+}
+
+function parseAllowedHosts(rawValue: string | undefined): string[] {
+  if (!rawValue) return [];
+  return Array.from(
+    new Set(
+      stripWrappingQuotes(rawValue)
+        .split(',')
+        .map((host) => host.trim().toLowerCase())
+        .filter((host) => host.length > 0)
+    )
+  );
 }
 
 export function normalizeSupabaseUrl(rawValue: string): string {
@@ -115,6 +148,16 @@ export function loadServerConfig(envInput: NodeJS.ProcessEnv = process.env): Ser
   const adminUsername = adminUsernameRaw || 'admin';
   const adminPassword = stripWrappingQuotes(raw.ADMIN_PASSWORD);
 
+  const canvasManualTokenEnabled = parseBooleanFlag(raw.CANVAS_MANUAL_TOKEN_ENABLED, false);
+  const canvasTokenEncryptionKey = stripWrappingQuotes(raw.CANVAS_TOKEN_ENCRYPTION_KEY);
+  const canvasAllowedHosts = parseAllowedHosts(raw.CANVAS_ALLOWED_HOSTS);
+  const canvasOauthClientId = stripWrappingQuotes(raw.CANVAS_OAUTH_CLIENT_ID);
+  const canvasOauthClientSecret = stripWrappingQuotes(raw.CANVAS_OAUTH_CLIENT_SECRET);
+  const canvasOauthRedirectUri = stripWrappingQuotes(raw.CANVAS_OAUTH_REDIRECT_URI);
+  const canvasOauthConfigured = Boolean(
+    canvasOauthClientId && canvasOauthClientSecret && canvasOauthRedirectUri
+  );
+
   const supabaseConfigured =
     supabaseUrl.length > 0 && supabaseServiceRoleKey.length > 0;
 
@@ -139,6 +182,13 @@ export function loadServerConfig(envInput: NodeJS.ProcessEnv = process.env): Ser
     adminUsername,
     adminPassword,
     backendMode: supabaseConfigured ? 'supabase' : 'local-dev',
+    canvasManualTokenEnabled,
+    canvasTokenEncryptionKey,
+    canvasAllowedHosts,
+    canvasOauthClientId,
+    canvasOauthClientSecret,
+    canvasOauthRedirectUri,
+    canvasOauthConfigured,
   };
 }
 

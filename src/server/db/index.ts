@@ -17,11 +17,15 @@ import {
   SupabaseQuizzesRepository,
   type QuizzesRepository,
 } from './quizzesRepo';
+import { LocalDevSchoolRepository } from './schoolLocalDevRepo';
+import type { SchoolRepository } from './schoolRepo';
+import { SupabaseSchoolRepository } from './schoolSupabaseRepo';
 
 let cachedRepo: AuthRepository | null = null;
 let cachedWorkspaceRepo: WorkspaceRepository | null = null;
 let cachedNotesRepo: NotesRepository | null = null;
 let cachedQuizzesRepo: QuizzesRepository | null = null;
+let cachedSchoolRepo: SchoolRepository | null = null;
 
 export function getAuthRepository(): AuthRepository {
   if (!cachedRepo) {
@@ -81,4 +85,19 @@ export function getQuizzesRepository(): QuizzesRepository {
     }
   }
   return cachedQuizzesRepo;
+}
+
+export function getSchoolRepository(): SchoolRepository {
+  if (!cachedSchoolRepo) {
+    const config = getServerConfig();
+    if (config.backendMode === 'supabase') {
+      cachedSchoolRepo = new SupabaseSchoolRepository(
+        config.supabaseUrl,
+        config.supabaseServiceRoleKey
+      );
+    } else {
+      cachedSchoolRepo = new LocalDevSchoolRepository(undefined, () => getNotesRepository());
+    }
+  }
+  return cachedSchoolRepo;
 }

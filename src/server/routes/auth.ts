@@ -18,10 +18,12 @@ import { registerUserRateLimiter, SlidingWindowRateLimiter } from '../auth/rateL
 import {
   getNotesRepository,
   getQuizzesRepository,
+  getSchoolRepository,
   getWorkspaceRepository,
 } from '../db';
 import type { NotesRepository } from '../db/notesRepo';
 import type { QuizzesRepository } from '../db/quizzesRepo';
+import type { SchoolRepository } from '../db/schoolRepo';
 import { ConflictError, type AuthRepository } from '../db/types';
 import type { WorkspaceRepository } from '../db/workspaceRepo';
 import type { ServerConfig } from '../env';
@@ -54,6 +56,7 @@ export interface AuthRouterDeps {
   workspaceRepo?: WorkspaceRepository;
   notesRepo?: NotesRepository;
   quizzesRepo?: QuizzesRepository;
+  schoolRepo?: SchoolRepository;
   deletionMaxAttempts?: number;
   deletionRetryDelayMs?: number;
 }
@@ -418,6 +421,7 @@ export function createAuthRouter(
         const workspaceRepo = deps.workspaceRepo ?? getWorkspaceRepository();
         const notesRepo = deps.notesRepo ?? getNotesRepository();
         const quizzesRepo = deps.quizzesRepo ?? getQuizzesRepository();
+        const schoolRepo = deps.schoolRepo ?? getSchoolRepository();
 
         try {
           await executeAccountDeletion({
@@ -426,6 +430,7 @@ export function createAuthRouter(
             workspaceRepo,
             notesRepo,
             quizzesRepo,
+            schoolRepo,
             maxAttempts: deps.deletionMaxAttempts,
             retryDelayMs: deps.deletionRetryDelayMs,
           });

@@ -23,7 +23,7 @@ export function classifySupabaseError(
     /Could not find the (table|function)|relation .* does not exist|schema cache/i.test(combined)
   ) {
     return new DatabaseConfigurationError(
-      'Database tables or RPC functions are missing in Supabase. Run supabase/migrations/0001_initial_schema.sql, 0002_builtin_reference_status.sql, and 0003_phase4_quota_and_notes.sql in your Supabase SQL Editor.',
+      'Database tables or RPC functions are missing in Supabase. Run supabase/migrations/0001_initial_schema.sql through 0006_school_canvas.sql in your Supabase SQL Editor.',
       503
     );
   }

@@ -18,7 +18,13 @@ var envSchema = z.object({
   SESSION_TTL_DAYS: z.coerce.number().int().min(1).max(60).default(14),
   ADMIN_USERNAME: z.string().optional().default("admin"),
   ADMIN_PASSWORD: z.string().optional().default(""),
-  ALLOW_LOCAL_DEV_STORE: z.string().optional().default("false")
+  ALLOW_LOCAL_DEV_STORE: z.string().optional().default("false"),
+  CANVAS_MANUAL_TOKEN_ENABLED: z.string().optional().default("false"),
+  CANVAS_TOKEN_ENCRYPTION_KEY: z.string().optional().default(""),
+  CANVAS_ALLOWED_HOSTS: z.string().optional().default(""),
+  CANVAS_OAUTH_CLIENT_ID: z.string().optional().default(""),
+  CANVAS_OAUTH_CLIENT_SECRET: z.string().optional().default(""),
+  CANVAS_OAUTH_REDIRECT_URI: z.string().optional().default("")
 });
 var cachedConfig = null;
 function stripWrappingQuotes(value) {
@@ -27,6 +33,21 @@ function stripWrappingQuotes(value) {
     return trimmed.slice(1, -1).trim();
   }
   return trimmed;
+}
+function parseBooleanFlag(rawValue, defaultValue = false) {
+  if (!rawValue) return defaultValue;
+  const cleaned = stripWrappingQuotes(rawValue).toLowerCase();
+  if (cleaned === "true" || cleaned === "1" || cleaned === "yes") return true;
+  if (cleaned === "false" || cleaned === "0" || cleaned === "no") return false;
+  return defaultValue;
+}
+function parseAllowedHosts(rawValue) {
+  if (!rawValue) return [];
+  return Array.from(
+    new Set(
+      stripWrappingQuotes(rawValue).split(",").map((host) => host.trim().toLowerCase()).filter((host) => host.length > 0)
+    )
+  );
 }
 function normalizeSupabaseUrl(rawValue) {
   const cleaned = stripWrappingQuotes(rawValue);
@@ -71,6 +92,15 @@ function loadServerConfig(envInput = process.env) {
   const adminUsernameRaw = stripWrappingQuotes(raw.ADMIN_USERNAME).toLowerCase();
   const adminUsername = adminUsernameRaw || "admin";
   const adminPassword = stripWrappingQuotes(raw.ADMIN_PASSWORD);
+  const canvasManualTokenEnabled = parseBooleanFlag(raw.CANVAS_MANUAL_TOKEN_ENABLED, false);
+  const canvasTokenEncryptionKey = stripWrappingQuotes(raw.CANVAS_TOKEN_ENCRYPTION_KEY);
+  const canvasAllowedHosts = parseAllowedHosts(raw.CANVAS_ALLOWED_HOSTS);
+  const canvasOauthClientId = stripWrappingQuotes(raw.CANVAS_OAUTH_CLIENT_ID);
+  const canvasOauthClientSecret = stripWrappingQuotes(raw.CANVAS_OAUTH_CLIENT_SECRET);
+  const canvasOauthRedirectUri = stripWrappingQuotes(raw.CANVAS_OAUTH_REDIRECT_URI);
+  const canvasOauthConfigured = Boolean(
+    canvasOauthClientId && canvasOauthClientSecret && canvasOauthRedirectUri
+  );
   const supabaseConfigured = supabaseUrl.length > 0 && supabaseServiceRoleKey.length > 0;
   if (!supabaseConfigured && raw.NODE_ENV === "production" && raw.ALLOW_LOCAL_DEV_STORE !== "true") {
     throw new Error(
@@ -91,7 +121,14 @@ function loadServerConfig(envInput = process.env) {
     sessionTtlDays: raw.SESSION_TTL_DAYS,
     adminUsername,
     adminPassword,
-    backendMode: supabaseConfigured ? "supabase" : "local-dev"
+    backendMode: supabaseConfigured ? "supabase" : "local-dev",
+    canvasManualTokenEnabled,
+    canvasTokenEncryptionKey,
+    canvasAllowedHosts,
+    canvasOauthClientId,
+    canvasOauthClientSecret,
+    canvasOauthRedirectUri,
+    canvasOauthConfigured
   };
 }
 function getServerConfig() {
@@ -403,7 +440,7 @@ function classifySupabaseError(context, err) {
   const combined = `${code} ${rawMessage} ${err?.details ?? ""} ${err?.hint ?? ""}`;
   if (code === "42P01" || code === "PGRST205" || code === "PGRST202" || /Could not find the (table|function)|relation .* does not exist|schema cache/i.test(combined)) {
     return new DatabaseConfigurationError(
-      "Database tables or RPC functions are missing in Supabase. Run supabase/migrations/0001_initial_schema.sql, 0002_builtin_reference_status.sql, and 0003_phase4_quota_and_notes.sql in your Supabase SQL Editor.",
+      "Database tables or RPC functions are missing in Supabase. Run supabase/migrations/0001_initial_schema.sql through 0006_school_canvas.sql in your Supabase SQL Editor.",
       503
     );
   }
@@ -5183,11 +5220,2310 @@ var SupabaseQuizzesRepository = class {
   }
 };
 
+// src/server/db/schoolLocalDevRepo.ts
+import crypto5 from "node:crypto";
+import fs5 from "node:fs";
+import path6 from "node:path";
+
+// src/server/db/schoolRepo.ts
+var SchoolNotFoundError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.statusCode = 404;
+    this.name = "SchoolNotFoundError";
+  }
+};
+
+// src/server/db/schoolLocalDevRepo.ts
+function createEmptyStore() {
+  return {
+    connections: [],
+    syncRuns: [],
+    courses: [],
+    assignments: [],
+    modules: [],
+    moduleItems: [],
+    pages: [],
+    files: [],
+    announcements: [],
+    externalLinks: [],
+    courseVisits: [],
+    courseNoteGroups: [],
+    assignmentEstimates: []
+  };
+}
+function toPublicConnection(conn) {
+  return {
+    id: conn.id,
+    userId: conn.userId,
+    provider: conn.provider,
+    institutionOrigin: conn.institutionOrigin,
+    credentialMode: conn.credentialMode,
+    connectionStatus: conn.connectionStatus,
+    canvasUserDisplayName: conn.canvasUserDisplayName,
+    aiEstimatesEnabled: conn.aiEstimatesEnabled,
+    aiDisclosureAcknowledgedAt: conn.aiDisclosureAcknowledgedAt,
+    lastSyncStartedAt: conn.lastSyncStartedAt,
+    lastSyncCompletedAt: conn.lastSyncCompletedAt,
+    lastSyncStatus: conn.lastSyncStatus,
+    lastSyncErrorCode: conn.lastSyncErrorCode,
+    createdAt: conn.createdAt,
+    updatedAt: conn.updatedAt
+  };
+}
+var LocalDevSchoolRepository = class {
+  constructor(baseDir, resolveNotesRepo) {
+    this.lockChain = Promise.resolve();
+    const resolvedBase = baseDir ?? path6.resolve(process.cwd(), ".local-dev-data");
+    this.storeFilePath = path6.resolve(resolvedBase, "school-store.json");
+    this.resolveNotesRepo = resolveNotesRepo;
+    this.data = this.load();
+  }
+  async runSerialized(fn) {
+    const previous = this.lockChain;
+    let release;
+    this.lockChain = new Promise((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+  load() {
+    const empty = createEmptyStore();
+    try {
+      if (fs5.existsSync(this.storeFilePath)) {
+        const raw = fs5.readFileSync(this.storeFilePath, "utf8");
+        const parsed = JSON.parse(raw);
+        return {
+          connections: Array.isArray(parsed.connections) ? parsed.connections : empty.connections,
+          syncRuns: Array.isArray(parsed.syncRuns) ? parsed.syncRuns : empty.syncRuns,
+          courses: Array.isArray(parsed.courses) ? parsed.courses : empty.courses,
+          assignments: Array.isArray(parsed.assignments) ? parsed.assignments : empty.assignments,
+          modules: Array.isArray(parsed.modules) ? parsed.modules : empty.modules,
+          moduleItems: Array.isArray(parsed.moduleItems) ? parsed.moduleItems : empty.moduleItems,
+          pages: Array.isArray(parsed.pages) ? parsed.pages : empty.pages,
+          files: Array.isArray(parsed.files) ? parsed.files : empty.files,
+          announcements: Array.isArray(parsed.announcements) ? parsed.announcements : empty.announcements,
+          externalLinks: Array.isArray(parsed.externalLinks) ? parsed.externalLinks : empty.externalLinks,
+          courseVisits: Array.isArray(parsed.courseVisits) ? parsed.courseVisits : empty.courseVisits,
+          courseNoteGroups: Array.isArray(parsed.courseNoteGroups) ? parsed.courseNoteGroups : empty.courseNoteGroups,
+          assignmentEstimates: Array.isArray(parsed.assignmentEstimates) ? parsed.assignmentEstimates : empty.assignmentEstimates
+        };
+      }
+    } catch {
+    }
+    return empty;
+  }
+  persist() {
+    const dir = path6.dirname(this.storeFilePath);
+    if (!fs5.existsSync(dir)) {
+      fs5.mkdirSync(dir, { recursive: true, mode: 448 });
+    }
+    const tmp = `${this.storeFilePath}.${crypto5.randomUUID()}.tmp`;
+    fs5.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 384 });
+    fs5.renameSync(tmp, this.storeFilePath);
+  }
+  purgeConnectionResourcesSync(connectionId, userId) {
+    const removedCourseIds = new Set(
+      this.data.courses.filter((c) => c.connectionId === connectionId && c.userId === userId).map((c) => c.id)
+    );
+    const removedAssignmentIds = new Set(
+      this.data.assignments.filter((a) => a.connectionId === connectionId && a.userId === userId).map((a) => a.id)
+    );
+    this.data.syncRuns = this.data.syncRuns.filter(
+      (r) => !(r.connectionId === connectionId && r.userId === userId)
+    );
+    this.data.courses = this.data.courses.filter(
+      (c) => !(c.connectionId === connectionId && c.userId === userId)
+    );
+    this.data.assignments = this.data.assignments.filter(
+      (a) => !(a.connectionId === connectionId && a.userId === userId)
+    );
+    this.data.modules = this.data.modules.filter(
+      (m) => !(m.connectionId === connectionId && m.userId === userId)
+    );
+    this.data.moduleItems = this.data.moduleItems.filter(
+      (mi) => !(mi.connectionId === connectionId && mi.userId === userId)
+    );
+    this.data.pages = this.data.pages.filter(
+      (p) => !(p.connectionId === connectionId && p.userId === userId)
+    );
+    this.data.files = this.data.files.filter(
+      (f) => !(f.connectionId === connectionId && f.userId === userId)
+    );
+    this.data.announcements = this.data.announcements.filter(
+      (a) => !(a.connectionId === connectionId && a.userId === userId)
+    );
+    this.data.externalLinks = this.data.externalLinks.filter(
+      (l) => !(l.connectionId === connectionId && l.userId === userId)
+    );
+    this.data.courseVisits = this.data.courseVisits.filter(
+      (v) => !(v.userId === userId && removedCourseIds.has(v.courseId))
+    );
+    this.data.courseNoteGroups = this.data.courseNoteGroups.filter(
+      (l) => !(l.userId === userId && removedCourseIds.has(l.courseId))
+    );
+    this.data.assignmentEstimates = this.data.assignmentEstimates.filter(
+      (e) => !(e.userId === userId && removedAssignmentIds.has(e.assignmentId))
+    );
+  }
+  async getConnectionForUser(userId, provider = "canvas") {
+    const found = this.data.connections.find(
+      (c) => c.userId === userId && c.provider === provider && c.connectionStatus !== "disconnected"
+    );
+    return found ? toPublicConnection(found) : null;
+  }
+  async getConnectionWithSecretForUser(userId, provider = "canvas") {
+    const found = this.data.connections.find(
+      (c) => c.userId === userId && c.provider === provider && c.connectionStatus !== "disconnected" && c.tokenCiphertext.length > 0
+    );
+    return found ? { ...found } : null;
+  }
+  async upsertConnection(input) {
+    return this.runSerialized(() => {
+      const provider = input.provider ?? "canvas";
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const existing = this.data.connections.find(
+        (c) => c.userId === input.userId && c.provider === provider
+      );
+      if (existing) {
+        if (existing.institutionOrigin !== input.institutionOrigin) {
+          this.purgeConnectionResourcesSync(existing.id, input.userId);
+        }
+        existing.institutionOrigin = input.institutionOrigin;
+        existing.credentialMode = input.credentialMode;
+        existing.tokenCiphertext = input.tokenCiphertext;
+        existing.tokenIv = input.tokenIv;
+        existing.tokenAuthTag = input.tokenAuthTag;
+        existing.encryptionKeyVersion = input.encryptionKeyVersion;
+        existing.connectionStatus = input.connectionStatus ?? "connected";
+        existing.canvasUserDisplayName = input.canvasUserDisplayName ?? null;
+        existing.lastSyncErrorCode = null;
+        existing.updatedAt = now;
+        this.persist();
+        return toPublicConnection(existing);
+      }
+      const created = {
+        id: crypto5.randomUUID(),
+        userId: input.userId,
+        provider,
+        institutionOrigin: input.institutionOrigin,
+        credentialMode: input.credentialMode,
+        tokenCiphertext: input.tokenCiphertext,
+        tokenIv: input.tokenIv,
+        tokenAuthTag: input.tokenAuthTag,
+        encryptionKeyVersion: input.encryptionKeyVersion,
+        connectionStatus: input.connectionStatus ?? "connected",
+        canvasUserDisplayName: input.canvasUserDisplayName ?? null,
+        aiEstimatesEnabled: true,
+        aiDisclosureAcknowledgedAt: null,
+        lastSyncStartedAt: null,
+        lastSyncCompletedAt: null,
+        lastSyncStatus: "idle",
+        lastSyncErrorCode: null,
+        createdAt: now,
+        updatedAt: now
+      };
+      this.data.connections.push(created);
+      this.persist();
+      return toPublicConnection(created);
+    });
+  }
+  async updateConnectionSyncState(input) {
+    return this.runSerialized(() => {
+      const target = this.data.connections.find(
+        (c) => c.id === input.connectionId && c.userId === input.userId
+      );
+      if (!target) return null;
+      if (input.connectionStatus !== void 0) target.connectionStatus = input.connectionStatus;
+      if (input.lastSyncStartedAt !== void 0) target.lastSyncStartedAt = input.lastSyncStartedAt;
+      if (input.lastSyncCompletedAt !== void 0)
+        target.lastSyncCompletedAt = input.lastSyncCompletedAt;
+      if (input.lastSyncStatus !== void 0) target.lastSyncStatus = input.lastSyncStatus;
+      if (input.lastSyncErrorCode !== void 0) target.lastSyncErrorCode = input.lastSyncErrorCode;
+      target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      this.persist();
+      return toPublicConnection(target);
+    });
+  }
+  async updateAiPreferences(input) {
+    return this.runSerialized(() => {
+      const provider = input.provider ?? "canvas";
+      const target = this.data.connections.find(
+        (c) => c.userId === input.userId && c.provider === provider
+      );
+      if (!target) return null;
+      if (input.aiEstimatesEnabled !== void 0) {
+        target.aiEstimatesEnabled = input.aiEstimatesEnabled;
+      }
+      if (input.aiDisclosureAcknowledgedAt !== void 0) {
+        target.aiDisclosureAcknowledgedAt = input.aiDisclosureAcknowledgedAt;
+      }
+      target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      this.persist();
+      return toPublicConnection(target);
+    });
+  }
+  async disconnectConnection(input) {
+    return this.runSerialized(() => {
+      const provider = input.provider ?? "canvas";
+      const purgeCache = input.purgeCache ?? true;
+      const idx = this.data.connections.findIndex(
+        (c) => c.userId === input.userId && c.provider === provider
+      );
+      if (idx === -1) {
+        return { disconnected: false, purgedCache: false };
+      }
+      const target = this.data.connections[idx];
+      if (purgeCache) {
+        this.purgeConnectionResourcesSync(target.id, input.userId);
+        this.data.connections.splice(idx, 1);
+      } else {
+        target.tokenCiphertext = "";
+        target.tokenIv = "";
+        target.tokenAuthTag = "";
+        target.encryptionKeyVersion = "scrubbed";
+        target.connectionStatus = "disconnected";
+        target.lastSyncErrorCode = null;
+        target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      }
+      this.persist();
+      return { disconnected: true, purgedCache: purgeCache };
+    });
+  }
+  async createSyncRun(input) {
+    return this.runSerialized(() => {
+      const ownedConn = this.data.connections.find(
+        (c) => c.id === input.connectionId && c.userId === input.userId
+      );
+      if (!ownedConn) {
+        throw new SchoolNotFoundError("LMS connection not found.");
+      }
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const run = {
+        id: crypto5.randomUUID(),
+        connectionId: input.connectionId,
+        userId: input.userId,
+        status: "running",
+        startedAt: now,
+        completedAt: null,
+        resourceResults: {},
+        safeErrorSummary: null,
+        createdAt: now
+      };
+      this.data.syncRuns.push(run);
+      this.persist();
+      return { ...run };
+    });
+  }
+  async completeSyncRun(input) {
+    return this.runSerialized(() => {
+      const run = this.data.syncRuns.find(
+        (r) => r.id === input.runId && r.userId === input.userId
+      );
+      if (!run) return null;
+      run.status = input.status;
+      run.resourceResults = input.resourceResults;
+      run.safeErrorSummary = input.safeErrorSummary ?? null;
+      run.completedAt = input.completedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+      this.persist();
+      return { ...run };
+    });
+  }
+  async getLatestSyncRunForUser(userId, connectionId) {
+    const matched = this.data.syncRuns.filter((r) => r.userId === userId && (!connectionId || r.connectionId === connectionId)).sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+    return matched[0] ? { ...matched[0] } : null;
+  }
+  async upsertCourses(input) {
+    return this.runSerialized(() => {
+      const ownedConn = this.data.connections.find(
+        (c) => c.id === input.connectionId && c.userId === input.userId
+      );
+      if (!ownedConn) {
+        throw new SchoolNotFoundError("LMS connection not found.");
+      }
+      const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+      const incomingIds = new Set(input.courses.map((c) => c.canvasId));
+      const upserted = [];
+      for (const item of input.courses) {
+        const existing = this.data.courses.find(
+          (c) => c.connectionId === input.connectionId && c.canvasId === item.canvasId
+        );
+        if (existing) {
+          existing.name = item.name;
+          existing.courseCode = item.courseCode ?? null;
+          existing.termName = item.termName ?? null;
+          existing.sectionName = item.sectionName ?? null;
+          existing.workflowState = item.workflowState ?? "available";
+          existing.timeZone = item.timeZone ?? null;
+          existing.courseColor = item.courseColor ?? null;
+          existing.courseImageUrl = item.courseImageUrl ?? null;
+          if (item.syllabusHtmlSanitized !== void 0) {
+            existing.syllabusHtmlSanitized = item.syllabusHtmlSanitized;
+          }
+          existing.sourceUrl = item.sourceUrl ?? null;
+          existing.providerData = item.providerData ?? {};
+          existing.isRemovedUpstream = false;
+          existing.lastSyncedAt = now;
+          existing.updatedAt = now;
+          upserted.push({ ...existing });
+        } else {
+          const created = {
+            id: crypto5.randomUUID(),
+            connectionId: input.connectionId,
+            userId: input.userId,
+            canvasId: item.canvasId,
+            name: item.name,
+            courseCode: item.courseCode ?? null,
+            termName: item.termName ?? null,
+            sectionName: item.sectionName ?? null,
+            workflowState: item.workflowState ?? "available",
+            timeZone: item.timeZone ?? null,
+            courseColor: item.courseColor ?? null,
+            courseImageUrl: item.courseImageUrl ?? null,
+            syllabusHtmlSanitized: item.syllabusHtmlSanitized ?? null,
+            sourceUrl: item.sourceUrl ?? null,
+            providerData: item.providerData ?? {},
+            isRemovedUpstream: false,
+            lastSyncedAt: now,
+            createdAt: now,
+            updatedAt: now
+          };
+          this.data.courses.push(created);
+          upserted.push({ ...created });
+        }
+      }
+      if (input.markMissingRemoved) {
+        for (const existing of this.data.courses) {
+          if (existing.connectionId === input.connectionId && existing.userId === input.userId && !incomingIds.has(existing.canvasId)) {
+            existing.isRemovedUpstream = true;
+            existing.updatedAt = now;
+          }
+        }
+      }
+      this.persist();
+      return upserted;
+    });
+  }
+  async upsertAssignments(input) {
+    return this.runSerialized(() => {
+      const course = this.data.courses.find(
+        (c) => c.id === input.courseId && c.connectionId === input.connectionId && c.userId === input.userId
+      );
+      if (!course) {
+        throw new SchoolNotFoundError("Course not found.");
+      }
+      const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+      const incomingIds = new Set(input.assignments.map((a) => a.canvasId));
+      const upserted = [];
+      for (const item of input.assignments) {
+        const existing = this.data.assignments.find(
+          (a) => a.connectionId === input.connectionId && a.canvasId === item.canvasId
+        );
+        if (existing) {
+          existing.courseId = input.courseId;
+          existing.courseCanvasId = item.courseCanvasId;
+          existing.title = item.title;
+          existing.descriptionHtmlSanitized = item.descriptionHtmlSanitized ?? null;
+          existing.descriptionExcerpt = item.descriptionExcerpt ?? null;
+          existing.dueAt = item.dueAt ?? null;
+          existing.dueAtRaw = item.dueAtRaw ?? null;
+          existing.assignmentType = item.assignmentType ?? "unspecified";
+          existing.submissionState = item.submissionState ?? "unsubmitted";
+          existing.isCompleted = item.isCompleted ?? false;
+          existing.pointsPossible = item.pointsPossible ?? null;
+          existing.sourceUrl = item.sourceUrl ?? null;
+          existing.providerData = item.providerData ?? {};
+          existing.isRemovedUpstream = false;
+          existing.lastSyncedAt = now;
+          existing.updatedAt = now;
+          upserted.push({ ...existing });
+        } else {
+          const created = {
+            id: crypto5.randomUUID(),
+            connectionId: input.connectionId,
+            courseId: input.courseId,
+            userId: input.userId,
+            canvasId: item.canvasId,
+            courseCanvasId: item.courseCanvasId,
+            title: item.title,
+            descriptionHtmlSanitized: item.descriptionHtmlSanitized ?? null,
+            descriptionExcerpt: item.descriptionExcerpt ?? null,
+            dueAt: item.dueAt ?? null,
+            dueAtRaw: item.dueAtRaw ?? null,
+            assignmentType: item.assignmentType ?? "unspecified",
+            submissionState: item.submissionState ?? "unsubmitted",
+            isCompleted: item.isCompleted ?? false,
+            pointsPossible: item.pointsPossible ?? null,
+            sourceUrl: item.sourceUrl ?? null,
+            providerData: item.providerData ?? {},
+            isRemovedUpstream: false,
+            lastSyncedAt: now,
+            createdAt: now,
+            updatedAt: now
+          };
+          this.data.assignments.push(created);
+          upserted.push({ ...created });
+        }
+      }
+      if (input.markMissingRemoved) {
+        for (const existing of this.data.assignments) {
+          if (existing.connectionId === input.connectionId && existing.courseId === input.courseId && existing.userId === input.userId && !incomingIds.has(existing.canvasId)) {
+            existing.isRemovedUpstream = true;
+            existing.updatedAt = now;
+          }
+        }
+      }
+      this.persist();
+      return upserted;
+    });
+  }
+  async upsertModulesAndItems(input) {
+    return this.runSerialized(() => {
+      const course = this.data.courses.find(
+        (c) => c.id === input.courseId && c.connectionId === input.connectionId && c.userId === input.userId
+      );
+      if (!course) {
+        throw new SchoolNotFoundError("Course not found.");
+      }
+      const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+      const moduleByCanvasId = /* @__PURE__ */ new Map();
+      const incomingModuleIds = new Set(input.modules.map((m) => m.canvasId));
+      const upsertedModules = [];
+      for (const mod of input.modules) {
+        const existing = this.data.modules.find(
+          (m) => m.connectionId === input.connectionId && m.canvasId === mod.canvasId
+        );
+        if (existing) {
+          existing.courseId = input.courseId;
+          existing.courseCanvasId = mod.courseCanvasId;
+          existing.position = mod.position;
+          existing.name = mod.name;
+          existing.workflowState = mod.workflowState ?? null;
+          existing.itemsCount = mod.itemsCount ?? 0;
+          existing.sourceUrl = mod.sourceUrl ?? null;
+          existing.providerData = mod.providerData ?? {};
+          existing.isRemovedUpstream = false;
+          existing.lastSyncedAt = now;
+          existing.updatedAt = now;
+          moduleByCanvasId.set(existing.canvasId, existing);
+          upsertedModules.push({ ...existing });
+        } else {
+          const created = {
+            id: crypto5.randomUUID(),
+            connectionId: input.connectionId,
+            courseId: input.courseId,
+            userId: input.userId,
+            canvasId: mod.canvasId,
+            courseCanvasId: mod.courseCanvasId,
+            position: mod.position,
+            name: mod.name,
+            workflowState: mod.workflowState ?? null,
+            itemsCount: mod.itemsCount ?? 0,
+            sourceUrl: mod.sourceUrl ?? null,
+            providerData: mod.providerData ?? {},
+            isRemovedUpstream: false,
+            lastSyncedAt: now,
+            createdAt: now,
+            updatedAt: now
+          };
+          this.data.modules.push(created);
+          moduleByCanvasId.set(created.canvasId, created);
+          upsertedModules.push({ ...created });
+        }
+      }
+      if (input.markMissingRemoved) {
+        for (const existing of this.data.modules) {
+          if (existing.connectionId === input.connectionId && existing.courseId === input.courseId && existing.userId === input.userId && !incomingModuleIds.has(existing.canvasId)) {
+            existing.isRemovedUpstream = true;
+            existing.updatedAt = now;
+          }
+        }
+      }
+      const incomingItemKeys = new Set(
+        input.items.map((it) => `${it.moduleCanvasId}::${it.canvasId}`)
+      );
+      const upsertedItems = [];
+      for (const item of input.items) {
+        const parentModule = moduleByCanvasId.get(item.moduleCanvasId) ?? this.data.modules.find(
+          (m) => m.connectionId === input.connectionId && m.courseId === input.courseId && m.canvasId === item.moduleCanvasId
+        );
+        if (!parentModule) continue;
+        const existing = this.data.moduleItems.find(
+          (mi) => mi.connectionId === input.connectionId && mi.moduleCanvasId === item.moduleCanvasId && mi.canvasId === item.canvasId
+        );
+        if (existing) {
+          existing.courseId = input.courseId;
+          existing.moduleId = parentModule.id;
+          existing.courseCanvasId = item.courseCanvasId;
+          existing.position = item.position;
+          existing.title = item.title;
+          existing.itemType = item.itemType;
+          existing.contentCanvasId = item.contentCanvasId ?? null;
+          existing.pageUrlSlug = item.pageUrlSlug ?? null;
+          existing.externalUrl = item.externalUrl ?? null;
+          existing.sourceUrl = item.sourceUrl ?? null;
+          existing.providerData = item.providerData ?? {};
+          existing.isRemovedUpstream = false;
+          existing.lastSyncedAt = now;
+          existing.updatedAt = now;
+          upsertedItems.push({ ...existing });
+        } else {
+          const created = {
+            id: crypto5.randomUUID(),
+            connectionId: input.connectionId,
+            courseId: input.courseId,
+            moduleId: parentModule.id,
+            userId: input.userId,
+            canvasId: item.canvasId,
+            courseCanvasId: item.courseCanvasId,
+            moduleCanvasId: item.moduleCanvasId,
+            position: item.position,
+            title: item.title,
+            itemType: item.itemType,
+            contentCanvasId: item.contentCanvasId ?? null,
+            pageUrlSlug: item.pageUrlSlug ?? null,
+            externalUrl: item.externalUrl ?? null,
+            sourceUrl: item.sourceUrl ?? null,
+            providerData: item.providerData ?? {},
+            isRemovedUpstream: false,
+            lastSyncedAt: now,
+            createdAt: now,
+            updatedAt: now
+          };
+          this.data.moduleItems.push(created);
+          upsertedItems.push({ ...created });
+        }
+      }
+      if (input.markMissingRemoved) {
+        for (const existing of this.data.moduleItems) {
+          if (existing.connectionId === input.connectionId && existing.courseId === input.courseId && existing.userId === input.userId && !incomingItemKeys.has(`${existing.moduleCanvasId}::${existing.canvasId}`)) {
+            existing.isRemovedUpstream = true;
+            existing.updatedAt = now;
+          }
+        }
+      }
+      this.persist();
+      return { modules: upsertedModules, items: upsertedItems };
+    });
+  }
+  async upsertPages(input) {
+    return this.runSerialized(() => {
+      const course = this.data.courses.find(
+        (c) => c.id === input.courseId && c.connectionId === input.connectionId && c.userId === input.userId
+      );
+      if (!course) {
+        throw new SchoolNotFoundError("Course not found.");
+      }
+      const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+      const incomingKeys = new Set(input.pages.map((p) => `${p.courseCanvasId}::${p.canvasId}`));
+      const upserted = [];
+      for (const page of input.pages) {
+        const existing = this.data.pages.find(
+          (p) => p.connectionId === input.connectionId && p.courseCanvasId === page.courseCanvasId && p.canvasId === page.canvasId
+        );
+        if (existing) {
+          existing.courseId = input.courseId;
+          existing.urlSlug = page.urlSlug;
+          existing.title = page.title;
+          if (page.bodyHtmlSanitized !== void 0) {
+            existing.bodyHtmlSanitized = page.bodyHtmlSanitized;
+          }
+          existing.updatedAtLms = page.updatedAtLms ?? null;
+          existing.sourceUrl = page.sourceUrl ?? null;
+          existing.providerData = page.providerData ?? {};
+          existing.isRemovedUpstream = false;
+          existing.lastSyncedAt = now;
+          existing.updatedAt = now;
+          upserted.push({ ...existing });
+        } else {
+          const created = {
+            id: crypto5.randomUUID(),
+            connectionId: input.connectionId,
+            courseId: input.courseId,
+            userId: input.userId,
+            canvasId: page.canvasId,
+            courseCanvasId: page.courseCanvasId,
+            urlSlug: page.urlSlug,
+            title: page.title,
+            bodyHtmlSanitized: page.bodyHtmlSanitized ?? null,
+            updatedAtLms: page.updatedAtLms ?? null,
+            sourceUrl: page.sourceUrl ?? null,
+            providerData: page.providerData ?? {},
+            isRemovedUpstream: false,
+            lastSyncedAt: now,
+            createdAt: now,
+            updatedAt: now
+          };
+          this.data.pages.push(created);
+          upserted.push({ ...created });
+        }
+      }
+      if (input.markMissingRemoved) {
+        for (const existing of this.data.pages) {
+          if (existing.connectionId === input.connectionId && existing.courseId === input.courseId && existing.userId === input.userId && !incomingKeys.has(`${existing.courseCanvasId}::${existing.canvasId}`)) {
+            existing.isRemovedUpstream = true;
+            existing.updatedAt = now;
+          }
+        }
+      }
+      this.persist();
+      return upserted;
+    });
+  }
+  async upsertFiles(input) {
+    return this.runSerialized(() => {
+      const course = this.data.courses.find(
+        (c) => c.id === input.courseId && c.connectionId === input.connectionId && c.userId === input.userId
+      );
+      if (!course) {
+        throw new SchoolNotFoundError("Course not found.");
+      }
+      const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+      const incomingIds = new Set(input.files.map((f) => f.canvasId));
+      const upserted = [];
+      for (const file of input.files) {
+        const existing = this.data.files.find(
+          (f) => f.connectionId === input.connectionId && f.canvasId === file.canvasId
+        );
+        if (existing) {
+          existing.courseId = input.courseId;
+          existing.courseCanvasId = file.courseCanvasId;
+          existing.displayName = file.displayName;
+          existing.contentType = file.contentType ?? null;
+          existing.sizeBytes = file.sizeBytes ?? null;
+          existing.folderPath = file.folderPath ?? null;
+          existing.accessState = file.accessState ?? "available";
+          existing.updatedAtLms = file.updatedAtLms ?? null;
+          existing.sourceUrl = file.sourceUrl ?? null;
+          existing.providerData = file.providerData ?? {};
+          existing.isRemovedUpstream = false;
+          existing.lastSyncedAt = now;
+          existing.updatedAt = now;
+          upserted.push({ ...existing });
+        } else {
+          const created = {
+            id: crypto5.randomUUID(),
+            connectionId: input.connectionId,
+            courseId: input.courseId,
+            userId: input.userId,
+            canvasId: file.canvasId,
+            courseCanvasId: file.courseCanvasId,
+            displayName: file.displayName,
+            contentType: file.contentType ?? null,
+            sizeBytes: file.sizeBytes ?? null,
+            folderPath: file.folderPath ?? null,
+            accessState: file.accessState ?? "available",
+            updatedAtLms: file.updatedAtLms ?? null,
+            sourceUrl: file.sourceUrl ?? null,
+            providerData: file.providerData ?? {},
+            isRemovedUpstream: false,
+            lastSyncedAt: now,
+            createdAt: now,
+            updatedAt: now
+          };
+          this.data.files.push(created);
+          upserted.push({ ...created });
+        }
+      }
+      if (input.markMissingRemoved) {
+        for (const existing of this.data.files) {
+          if (existing.connectionId === input.connectionId && existing.courseId === input.courseId && existing.userId === input.userId && !incomingIds.has(existing.canvasId)) {
+            existing.isRemovedUpstream = true;
+            existing.updatedAt = now;
+          }
+        }
+      }
+      this.persist();
+      return upserted;
+    });
+  }
+  async upsertAnnouncements(input) {
+    return this.runSerialized(() => {
+      const course = this.data.courses.find(
+        (c) => c.id === input.courseId && c.connectionId === input.connectionId && c.userId === input.userId
+      );
+      if (!course) {
+        throw new SchoolNotFoundError("Course not found.");
+      }
+      const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+      const incomingIds = new Set(input.announcements.map((a) => a.canvasId));
+      const upserted = [];
+      for (const ann of input.announcements) {
+        const existing = this.data.announcements.find(
+          (a) => a.connectionId === input.connectionId && a.canvasId === ann.canvasId
+        );
+        if (existing) {
+          existing.courseId = input.courseId;
+          existing.courseCanvasId = ann.courseCanvasId;
+          existing.title = ann.title;
+          existing.bodyHtmlSanitized = ann.bodyHtmlSanitized ?? null;
+          existing.bodyExcerpt = ann.bodyExcerpt ?? null;
+          existing.postedAt = ann.postedAt ?? null;
+          existing.sourceUrl = ann.sourceUrl ?? null;
+          existing.providerData = ann.providerData ?? {};
+          existing.isRemovedUpstream = false;
+          existing.lastSyncedAt = now;
+          existing.updatedAt = now;
+          upserted.push({ ...existing });
+        } else {
+          const created = {
+            id: crypto5.randomUUID(),
+            connectionId: input.connectionId,
+            courseId: input.courseId,
+            userId: input.userId,
+            canvasId: ann.canvasId,
+            courseCanvasId: ann.courseCanvasId,
+            title: ann.title,
+            bodyHtmlSanitized: ann.bodyHtmlSanitized ?? null,
+            bodyExcerpt: ann.bodyExcerpt ?? null,
+            postedAt: ann.postedAt ?? null,
+            sourceUrl: ann.sourceUrl ?? null,
+            providerData: ann.providerData ?? {},
+            isRemovedUpstream: false,
+            lastSyncedAt: now,
+            createdAt: now,
+            updatedAt: now
+          };
+          this.data.announcements.push(created);
+          upserted.push({ ...created });
+        }
+      }
+      if (input.markMissingRemoved) {
+        for (const existing of this.data.announcements) {
+          if (existing.connectionId === input.connectionId && existing.courseId === input.courseId && existing.userId === input.userId && !incomingIds.has(existing.canvasId)) {
+            existing.isRemovedUpstream = true;
+            existing.updatedAt = now;
+          }
+        }
+      }
+      this.persist();
+      return upserted;
+    });
+  }
+  async upsertExternalLinks(input) {
+    return this.runSerialized(() => {
+      const course = this.data.courses.find(
+        (c) => c.id === input.courseId && c.connectionId === input.connectionId && c.userId === input.userId
+      );
+      if (!course) {
+        throw new SchoolNotFoundError("Course not found.");
+      }
+      const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+      const incomingKeys = new Set(input.links.map((l) => `${l.courseCanvasId}::${l.canvasId}`));
+      const upserted = [];
+      for (const link of input.links) {
+        const existing = this.data.externalLinks.find(
+          (l) => l.connectionId === input.connectionId && l.courseCanvasId === link.courseCanvasId && l.canvasId === link.canvasId
+        );
+        if (existing) {
+          existing.courseId = input.courseId;
+          existing.title = link.title;
+          existing.destinationUrl = link.destinationUrl;
+          existing.originKind = link.originKind;
+          existing.sourceUrl = link.sourceUrl ?? null;
+          existing.providerData = link.providerData ?? {};
+          existing.isRemovedUpstream = false;
+          existing.lastSyncedAt = now;
+          existing.updatedAt = now;
+          upserted.push({ ...existing });
+        } else {
+          const created = {
+            id: crypto5.randomUUID(),
+            connectionId: input.connectionId,
+            courseId: input.courseId,
+            userId: input.userId,
+            canvasId: link.canvasId,
+            courseCanvasId: link.courseCanvasId,
+            title: link.title,
+            destinationUrl: link.destinationUrl,
+            originKind: link.originKind,
+            sourceUrl: link.sourceUrl ?? null,
+            providerData: link.providerData ?? {},
+            isRemovedUpstream: false,
+            lastSyncedAt: now,
+            createdAt: now,
+            updatedAt: now
+          };
+          this.data.externalLinks.push(created);
+          upserted.push({ ...created });
+        }
+      }
+      if (input.markMissingRemoved) {
+        for (const existing of this.data.externalLinks) {
+          if (existing.connectionId === input.connectionId && existing.courseId === input.courseId && existing.userId === input.userId && !incomingKeys.has(`${existing.courseCanvasId}::${existing.canvasId}`)) {
+            existing.isRemovedUpstream = true;
+            existing.updatedAt = now;
+          }
+        }
+      }
+      this.persist();
+      return upserted;
+    });
+  }
+  async listCoursesForUser(userId) {
+    return this.data.courses.filter((c) => c.userId === userId && !c.isRemovedUpstream).map((c) => ({ ...c })).sort((a, b) => a.name.localeCompare(b.name));
+  }
+  async getCourseByIdForUser(courseId, userId) {
+    const found = this.data.courses.find(
+      (c) => c.id === courseId && c.userId === userId && !c.isRemovedUpstream
+    );
+    return found ? { ...found } : null;
+  }
+  hydrateAssignment(a, courseMap, estimateMap) {
+    const course = courseMap.get(a.courseId);
+    const estimate = estimateMap.get(a.id) ?? null;
+    return {
+      ...a,
+      courseName: course?.name ?? "Unknown course",
+      courseCode: course?.courseCode ?? null,
+      courseTimeZone: course?.timeZone ?? null,
+      estimate: estimate ? { ...estimate } : null
+    };
+  }
+  async listAssignmentsForUser(userId, filters = {}) {
+    const courseMap = new Map(
+      this.data.courses.filter((c) => c.userId === userId).map((c) => [c.id, c])
+    );
+    const estimateMap = new Map(
+      this.data.assignmentEstimates.filter((e) => e.userId === userId).map((e) => [e.assignmentId, e])
+    );
+    return this.data.assignments.filter((a) => {
+      if (a.userId !== userId) return false;
+      if (!filters.includeRemoved && a.isRemovedUpstream) return false;
+      if (filters.courseId && a.courseId !== filters.courseId) return false;
+      const course = courseMap.get(a.courseId);
+      if (!filters.includeRemoved && course?.isRemovedUpstream) return false;
+      return true;
+    }).map((a) => this.hydrateAssignment(a, courseMap, estimateMap));
+  }
+  async getAssignmentByIdForUser(assignmentId, userId) {
+    const found = this.data.assignments.find(
+      (a) => a.id === assignmentId && a.userId === userId && !a.isRemovedUpstream
+    );
+    if (!found) return null;
+    const course = this.data.courses.find(
+      (c) => c.id === found.courseId && c.userId === userId && !c.isRemovedUpstream
+    );
+    if (!course) return null;
+    const estimate = this.data.assignmentEstimates.find(
+      (e) => e.assignmentId === found.id && e.userId === userId
+    ) ?? null;
+    return {
+      ...found,
+      courseName: course.name,
+      courseCode: course.courseCode,
+      courseTimeZone: course.timeZone,
+      estimate: estimate ? { ...estimate } : null
+    };
+  }
+  async getCourseMaterialsForUser(courseId, userId) {
+    const course = await this.getCourseByIdForUser(courseId, userId);
+    if (!course) return null;
+    const modules = this.data.modules.filter((m) => m.courseId === courseId && m.userId === userId && !m.isRemovedUpstream).sort((a, b) => a.position - b.position).map((mod) => ({
+      ...mod,
+      items: this.data.moduleItems.filter((mi) => mi.moduleId === mod.id && mi.userId === userId && !mi.isRemovedUpstream).sort((a, b) => a.position - b.position).map((mi) => ({ ...mi }))
+    }));
+    const pages = this.data.pages.filter((p) => p.courseId === courseId && p.userId === userId && !p.isRemovedUpstream).sort((a, b) => a.title.localeCompare(b.title)).map((p) => ({ ...p }));
+    const files = this.data.files.filter((f) => f.courseId === courseId && f.userId === userId && !f.isRemovedUpstream).sort((a, b) => a.displayName.localeCompare(b.displayName)).map((f) => ({ ...f }));
+    const announcements = this.data.announcements.filter((a) => a.courseId === courseId && a.userId === userId && !a.isRemovedUpstream).sort((a, b) => (Date.parse(b.postedAt ?? "") || 0) - (Date.parse(a.postedAt ?? "") || 0)).map((a) => ({ ...a }));
+    const externalLinks = this.data.externalLinks.filter((l) => l.courseId === courseId && l.userId === userId && !l.isRemovedUpstream).sort((a, b) => a.title.localeCompare(b.title)).map((l) => ({ ...l }));
+    const assignments = await this.listAssignmentsForUser(userId, { courseId });
+    const linkedGroups = await this.listLinkedGroupsForCourse(courseId, userId);
+    return {
+      course,
+      modules,
+      pages,
+      files,
+      announcements,
+      externalLinks,
+      assignments,
+      linkedGroups
+    };
+  }
+  async getFileByIdForUser(fileId, userId) {
+    const found = this.data.files.find(
+      (f) => f.id === fileId && f.userId === userId && !f.isRemovedUpstream
+    );
+    return found ? { ...found } : null;
+  }
+  async recordCourseVisit(input) {
+    await this.runSerialized(() => {
+      const course = this.data.courses.find(
+        (c) => c.id === input.courseId && c.userId === input.userId && !c.isRemovedUpstream
+      );
+      if (!course) {
+        throw new SchoolNotFoundError("Course not found.");
+      }
+      const now = input.visitedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+      const existing = this.data.courseVisits.find(
+        (v) => v.userId === input.userId && v.courseId === input.courseId
+      );
+      if (existing) {
+        existing.lastVisitedAt = now;
+        existing.updatedAt = now;
+      } else {
+        this.data.courseVisits.push({
+          id: crypto5.randomUUID(),
+          userId: input.userId,
+          courseId: input.courseId,
+          lastVisitedAt: now,
+          createdAt: now,
+          updatedAt: now
+        });
+      }
+      this.persist();
+    });
+  }
+  async listRecentlyVisitedCourses(userId, limit = 3) {
+    const courseMap = new Map(
+      this.data.courses.filter((c) => c.userId === userId && !c.isRemovedUpstream).map((c) => [c.id, c])
+    );
+    return this.data.courseVisits.filter((v) => v.userId === userId && courseMap.has(v.courseId)).sort((a, b) => Date.parse(b.lastVisitedAt) - Date.parse(a.lastVisitedAt)).slice(0, Math.max(0, limit)).map((v) => ({
+      course: { ...courseMap.get(v.courseId) },
+      lastVisitedAt: v.lastVisitedAt
+    }));
+  }
+  async upsertAiAssignmentEstimate(input) {
+    return this.runSerialized(() => {
+      const assignment = this.data.assignments.find(
+        (a) => a.id === input.assignmentId && a.userId === input.userId && !a.isRemovedUpstream
+      );
+      if (!assignment) {
+        throw new SchoolNotFoundError("Assignment not found.");
+      }
+      const now = input.estimatedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+      const existing = this.data.assignmentEstimates.find(
+        (e) => e.assignmentId === input.assignmentId && e.userId === input.userId
+      );
+      if (existing) {
+        existing.aiDifficulty = input.difficulty;
+        existing.aiMinMinutes = input.minMinutes;
+        existing.aiMaxMinutes = input.maxMinutes;
+        existing.aiAssignmentType = input.assignmentType;
+        existing.aiConfidence = input.confidence;
+        existing.aiReason = input.reason;
+        existing.aiModel = input.model;
+        existing.aiEstimationVersion = input.estimationVersion;
+        existing.aiEstimatedAt = now;
+        existing.updatedAt = now;
+        this.persist();
+        return { ...existing };
+      }
+      const created = {
+        id: crypto5.randomUUID(),
+        assignmentId: input.assignmentId,
+        userId: input.userId,
+        aiDifficulty: input.difficulty,
+        aiMinMinutes: input.minMinutes,
+        aiMaxMinutes: input.maxMinutes,
+        aiAssignmentType: input.assignmentType,
+        aiConfidence: input.confidence,
+        aiReason: input.reason,
+        aiModel: input.model,
+        aiEstimationVersion: input.estimationVersion,
+        aiEstimatedAt: now,
+        studentDifficulty: null,
+        studentMinMinutes: null,
+        studentMaxMinutes: null,
+        studentOverriddenAt: null,
+        createdAt: now,
+        updatedAt: now
+      };
+      this.data.assignmentEstimates.push(created);
+      this.persist();
+      return { ...created };
+    });
+  }
+  async upsertStudentEstimateOverride(input) {
+    return this.runSerialized(() => {
+      const assignment = this.data.assignments.find(
+        (a) => a.id === input.assignmentId && a.userId === input.userId && !a.isRemovedUpstream
+      );
+      if (!assignment) {
+        throw new SchoolNotFoundError("Assignment not found.");
+      }
+      const now = input.overriddenAt ?? (/* @__PURE__ */ new Date()).toISOString();
+      const existing = this.data.assignmentEstimates.find(
+        (e) => e.assignmentId === input.assignmentId && e.userId === input.userId
+      );
+      if (existing) {
+        existing.studentDifficulty = input.difficulty;
+        existing.studentMinMinutes = input.minMinutes;
+        existing.studentMaxMinutes = input.maxMinutes;
+        existing.studentOverriddenAt = now;
+        existing.updatedAt = now;
+        this.persist();
+        return { ...existing };
+      }
+      const created = {
+        id: crypto5.randomUUID(),
+        assignmentId: input.assignmentId,
+        userId: input.userId,
+        aiDifficulty: null,
+        aiMinMinutes: null,
+        aiMaxMinutes: null,
+        aiAssignmentType: null,
+        aiConfidence: null,
+        aiReason: null,
+        aiModel: null,
+        aiEstimationVersion: null,
+        aiEstimatedAt: null,
+        studentDifficulty: input.difficulty,
+        studentMinMinutes: input.minMinutes,
+        studentMaxMinutes: input.maxMinutes,
+        studentOverriddenAt: now,
+        createdAt: now,
+        updatedAt: now
+      };
+      this.data.assignmentEstimates.push(created);
+      this.persist();
+      return { ...created };
+    });
+  }
+  async clearStudentEstimateOverride(input) {
+    return this.runSerialized(() => {
+      const existing = this.data.assignmentEstimates.find(
+        (e) => e.assignmentId === input.assignmentId && e.userId === input.userId
+      );
+      if (!existing) return null;
+      existing.studentDifficulty = null;
+      existing.studentMinMinutes = null;
+      existing.studentMaxMinutes = null;
+      existing.studentOverriddenAt = null;
+      existing.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      this.persist();
+      return { ...existing };
+    });
+  }
+  async listLinkedGroupsForCourse(courseId, userId) {
+    const course = this.data.courses.find(
+      (c) => c.id === courseId && c.userId === userId && !c.isRemovedUpstream
+    );
+    if (!course) return [];
+    const groups = await this.resolveNotesRepo().listGroups(userId);
+    const groupMap = new Map(groups.map((g) => [g.id, g]));
+    return this.data.courseNoteGroups.filter((l) => l.userId === userId && l.courseId === courseId && groupMap.has(l.groupId)).map((l) => ({
+      id: l.id,
+      userId: l.userId,
+      courseId: course.id,
+      courseName: course.name,
+      courseCode: course.courseCode,
+      groupId: l.groupId,
+      groupName: groupMap.get(l.groupId).name,
+      createdAt: l.createdAt
+    })).sort((a, b) => a.groupName.localeCompare(b.groupName));
+  }
+  async listAllCourseGroupLinksForUser(userId) {
+    const courses = new Map(
+      this.data.courses.filter((c) => c.userId === userId && !c.isRemovedUpstream).map((c) => [c.id, c])
+    );
+    const groups = await this.resolveNotesRepo().listGroups(userId);
+    const groupMap = new Map(groups.map((g) => [g.id, g]));
+    return this.data.courseNoteGroups.filter((l) => l.userId === userId && courses.has(l.courseId) && groupMap.has(l.groupId)).map((l) => {
+      const course = courses.get(l.courseId);
+      const group = groupMap.get(l.groupId);
+      return {
+        id: l.id,
+        userId: l.userId,
+        courseId: course.id,
+        courseName: course.name,
+        courseCode: course.courseCode,
+        groupId: group.id,
+        groupName: group.name,
+        createdAt: l.createdAt
+      };
+    }).sort((a, b) => a.courseName.localeCompare(b.courseName) || a.groupName.localeCompare(b.groupName));
+  }
+  async linkCourseToGroup(input) {
+    const ownedGroup = await this.resolveNotesRepo().getGroupByIdForUser(
+      input.groupId,
+      input.userId
+    );
+    if (!ownedGroup) {
+      throw new SchoolNotFoundError("Study group not found.");
+    }
+    return this.runSerialized(() => {
+      const course = this.data.courses.find(
+        (c) => c.id === input.courseId && c.userId === input.userId && !c.isRemovedUpstream
+      );
+      if (!course) {
+        throw new SchoolNotFoundError("Course not found.");
+      }
+      const existing = this.data.courseNoteGroups.find(
+        (l) => l.userId === input.userId && l.courseId === input.courseId && l.groupId === input.groupId
+      );
+      if (existing) {
+        return {
+          id: existing.id,
+          userId: existing.userId,
+          courseId: course.id,
+          courseName: course.name,
+          courseCode: course.courseCode,
+          groupId: ownedGroup.id,
+          groupName: ownedGroup.name,
+          createdAt: existing.createdAt
+        };
+      }
+      const created = {
+        id: crypto5.randomUUID(),
+        userId: input.userId,
+        courseId: input.courseId,
+        groupId: input.groupId,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      this.data.courseNoteGroups.push(created);
+      this.persist();
+      return {
+        id: created.id,
+        userId: created.userId,
+        courseId: course.id,
+        courseName: course.name,
+        courseCode: course.courseCode,
+        groupId: ownedGroup.id,
+        groupName: ownedGroup.name,
+        createdAt: created.createdAt
+      };
+    });
+  }
+  async unlinkCourseFromGroup(input) {
+    return this.runSerialized(() => {
+      const idx = this.data.courseNoteGroups.findIndex(
+        (l) => l.userId === input.userId && l.courseId === input.courseId && l.groupId === input.groupId
+      );
+      if (idx === -1) return false;
+      this.data.courseNoteGroups.splice(idx, 1);
+      this.persist();
+      return true;
+    });
+  }
+  async purgeUserSchoolData(userId) {
+    await this.runSerialized(() => {
+      this.data.connections = this.data.connections.filter((c) => c.userId !== userId);
+      this.data.syncRuns = this.data.syncRuns.filter((r) => r.userId !== userId);
+      this.data.courses = this.data.courses.filter((c) => c.userId !== userId);
+      this.data.assignments = this.data.assignments.filter((a) => a.userId !== userId);
+      this.data.modules = this.data.modules.filter((m) => m.userId !== userId);
+      this.data.moduleItems = this.data.moduleItems.filter((mi) => mi.userId !== userId);
+      this.data.pages = this.data.pages.filter((p) => p.userId !== userId);
+      this.data.files = this.data.files.filter((f) => f.userId !== userId);
+      this.data.announcements = this.data.announcements.filter((a) => a.userId !== userId);
+      this.data.externalLinks = this.data.externalLinks.filter((l) => l.userId !== userId);
+      this.data.courseVisits = this.data.courseVisits.filter((v) => v.userId !== userId);
+      this.data.courseNoteGroups = this.data.courseNoteGroups.filter((l) => l.userId !== userId);
+      this.data.assignmentEstimates = this.data.assignmentEstimates.filter(
+        (e) => e.userId !== userId
+      );
+      this.persist();
+    });
+  }
+};
+
+// src/server/db/schoolSupabaseRepo.ts
+import { createClient as createClient5 } from "@supabase/supabase-js";
+var PUBLIC_CONNECTION_COLUMNS = "id, user_id, provider, institution_origin, credential_mode, connection_status, canvas_user_display_name, ai_estimates_enabled, ai_disclosure_acknowledged_at, last_sync_started_at, last_sync_completed_at, last_sync_status, last_sync_error_code, created_at, updated_at";
+var SECRET_CONNECTION_COLUMNS = `${PUBLIC_CONNECTION_COLUMNS}, token_ciphertext, token_iv, token_auth_tag, encryption_key_version`;
+function mapPublicConnection(row) {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    provider: row.provider,
+    institutionOrigin: String(row.institution_origin),
+    credentialMode: row.credential_mode,
+    connectionStatus: row.connection_status,
+    canvasUserDisplayName: row.canvas_user_display_name ? String(row.canvas_user_display_name) : null,
+    aiEstimatesEnabled: Boolean(row.ai_estimates_enabled),
+    aiDisclosureAcknowledgedAt: row.ai_disclosure_acknowledged_at ? String(row.ai_disclosure_acknowledged_at) : null,
+    lastSyncStartedAt: row.last_sync_started_at ? String(row.last_sync_started_at) : null,
+    lastSyncCompletedAt: row.last_sync_completed_at ? String(row.last_sync_completed_at) : null,
+    lastSyncStatus: row.last_sync_status ?? "idle",
+    lastSyncErrorCode: row.last_sync_error_code ? String(row.last_sync_error_code) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  };
+}
+function mapSecretConnection(row) {
+  return {
+    ...mapPublicConnection(row),
+    tokenCiphertext: String(row.token_ciphertext ?? ""),
+    tokenIv: String(row.token_iv ?? ""),
+    tokenAuthTag: String(row.token_auth_tag ?? ""),
+    encryptionKeyVersion: String(row.encryption_key_version ?? "v1")
+  };
+}
+function mapSyncRun(row) {
+  return {
+    id: String(row.id),
+    connectionId: String(row.connection_id),
+    userId: String(row.user_id),
+    status: row.status,
+    startedAt: String(row.started_at),
+    completedAt: row.completed_at ? String(row.completed_at) : null,
+    resourceResults: row.resource_results_json ?? {},
+    safeErrorSummary: row.safe_error_summary ? String(row.safe_error_summary) : null,
+    createdAt: String(row.created_at)
+  };
+}
+function mapCourse(row) {
+  return {
+    id: String(row.id),
+    connectionId: String(row.connection_id),
+    userId: String(row.user_id),
+    canvasId: String(row.canvas_id),
+    name: String(row.name),
+    courseCode: row.course_code ? String(row.course_code) : null,
+    termName: row.term_name ? String(row.term_name) : null,
+    sectionName: row.section_name ? String(row.section_name) : null,
+    workflowState: String(row.workflow_state ?? "available"),
+    timeZone: row.time_zone ? String(row.time_zone) : null,
+    courseColor: row.course_color ? String(row.course_color) : null,
+    courseImageUrl: row.course_image_url ? String(row.course_image_url) : null,
+    syllabusHtmlSanitized: row.syllabus_html_sanitized ? String(row.syllabus_html_sanitized) : null,
+    sourceUrl: row.source_url ? String(row.source_url) : null,
+    providerData: row.provider_data_json ?? {},
+    isRemovedUpstream: Boolean(row.is_removed_upstream),
+    lastSyncedAt: String(row.last_synced_at),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  };
+}
+function mapAssignment(row) {
+  return {
+    id: String(row.id),
+    connectionId: String(row.connection_id),
+    courseId: String(row.course_id),
+    userId: String(row.user_id),
+    canvasId: String(row.canvas_id),
+    courseCanvasId: String(row.course_canvas_id),
+    title: String(row.title),
+    descriptionHtmlSanitized: row.description_html_sanitized ? String(row.description_html_sanitized) : null,
+    descriptionExcerpt: row.description_excerpt ? String(row.description_excerpt) : null,
+    dueAt: row.due_at ? String(row.due_at) : null,
+    dueAtRaw: row.due_at_raw ? String(row.due_at_raw) : null,
+    assignmentType: String(row.assignment_type ?? "unspecified"),
+    submissionState: String(row.submission_state ?? "unsubmitted"),
+    isCompleted: Boolean(row.is_completed),
+    pointsPossible: row.points_possible === null || row.points_possible === void 0 ? null : Number(row.points_possible),
+    sourceUrl: row.source_url ? String(row.source_url) : null,
+    providerData: row.provider_data_json ?? {},
+    isRemovedUpstream: Boolean(row.is_removed_upstream),
+    lastSyncedAt: String(row.last_synced_at),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  };
+}
+function mapModule(row) {
+  return {
+    id: String(row.id),
+    connectionId: String(row.connection_id),
+    courseId: String(row.course_id),
+    userId: String(row.user_id),
+    canvasId: String(row.canvas_id),
+    courseCanvasId: String(row.course_canvas_id),
+    position: Number(row.position ?? 0),
+    name: String(row.name),
+    workflowState: row.workflow_state ? String(row.workflow_state) : null,
+    itemsCount: Number(row.items_count ?? 0),
+    sourceUrl: row.source_url ? String(row.source_url) : null,
+    providerData: row.provider_data_json ?? {},
+    isRemovedUpstream: Boolean(row.is_removed_upstream),
+    lastSyncedAt: String(row.last_synced_at),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  };
+}
+function mapModuleItem(row) {
+  return {
+    id: String(row.id),
+    connectionId: String(row.connection_id),
+    courseId: String(row.course_id),
+    moduleId: String(row.module_id),
+    userId: String(row.user_id),
+    canvasId: String(row.canvas_id),
+    courseCanvasId: String(row.course_canvas_id),
+    moduleCanvasId: String(row.module_canvas_id),
+    position: Number(row.position ?? 0),
+    title: String(row.title),
+    itemType: String(row.item_type),
+    contentCanvasId: row.content_canvas_id ? String(row.content_canvas_id) : null,
+    pageUrlSlug: row.page_url_slug ? String(row.page_url_slug) : null,
+    externalUrl: row.external_url ? String(row.external_url) : null,
+    sourceUrl: row.source_url ? String(row.source_url) : null,
+    providerData: row.provider_data_json ?? {},
+    isRemovedUpstream: Boolean(row.is_removed_upstream),
+    lastSyncedAt: String(row.last_synced_at),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  };
+}
+function mapPage(row) {
+  return {
+    id: String(row.id),
+    connectionId: String(row.connection_id),
+    courseId: String(row.course_id),
+    userId: String(row.user_id),
+    canvasId: String(row.canvas_id),
+    courseCanvasId: String(row.course_canvas_id),
+    urlSlug: String(row.url_slug),
+    title: String(row.title),
+    bodyHtmlSanitized: row.body_html_sanitized ? String(row.body_html_sanitized) : null,
+    updatedAtLms: row.updated_at_lms ? String(row.updated_at_lms) : null,
+    sourceUrl: row.source_url ? String(row.source_url) : null,
+    providerData: row.provider_data_json ?? {},
+    isRemovedUpstream: Boolean(row.is_removed_upstream),
+    lastSyncedAt: String(row.last_synced_at),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  };
+}
+function mapFile(row) {
+  return {
+    id: String(row.id),
+    connectionId: String(row.connection_id),
+    courseId: String(row.course_id),
+    userId: String(row.user_id),
+    canvasId: String(row.canvas_id),
+    courseCanvasId: String(row.course_canvas_id),
+    displayName: String(row.display_name),
+    contentType: row.content_type ? String(row.content_type) : null,
+    sizeBytes: row.size_bytes === null || row.size_bytes === void 0 ? null : Number(row.size_bytes),
+    folderPath: row.folder_path ? String(row.folder_path) : null,
+    accessState: row.access_state ?? "available",
+    updatedAtLms: row.updated_at_lms ? String(row.updated_at_lms) : null,
+    sourceUrl: row.source_url ? String(row.source_url) : null,
+    providerData: row.provider_data_json ?? {},
+    isRemovedUpstream: Boolean(row.is_removed_upstream),
+    lastSyncedAt: String(row.last_synced_at),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  };
+}
+function mapAnnouncement(row) {
+  return {
+    id: String(row.id),
+    connectionId: String(row.connection_id),
+    courseId: String(row.course_id),
+    userId: String(row.user_id),
+    canvasId: String(row.canvas_id),
+    courseCanvasId: String(row.course_canvas_id),
+    title: String(row.title),
+    bodyHtmlSanitized: row.body_html_sanitized ? String(row.body_html_sanitized) : null,
+    bodyExcerpt: row.body_excerpt ? String(row.body_excerpt) : null,
+    postedAt: row.posted_at ? String(row.posted_at) : null,
+    sourceUrl: row.source_url ? String(row.source_url) : null,
+    providerData: row.provider_data_json ?? {},
+    isRemovedUpstream: Boolean(row.is_removed_upstream),
+    lastSyncedAt: String(row.last_synced_at),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  };
+}
+function mapExternalLink(row) {
+  return {
+    id: String(row.id),
+    connectionId: String(row.connection_id),
+    courseId: String(row.course_id),
+    userId: String(row.user_id),
+    canvasId: String(row.canvas_id),
+    courseCanvasId: String(row.course_canvas_id),
+    title: String(row.title),
+    destinationUrl: String(row.destination_url),
+    originKind: String(row.origin_kind),
+    sourceUrl: row.source_url ? String(row.source_url) : null,
+    providerData: row.provider_data_json ?? {},
+    isRemovedUpstream: Boolean(row.is_removed_upstream),
+    lastSyncedAt: String(row.last_synced_at),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  };
+}
+function mapEstimate(row) {
+  return {
+    id: String(row.id),
+    assignmentId: String(row.assignment_id),
+    userId: String(row.user_id),
+    aiDifficulty: row.ai_difficulty === null || row.ai_difficulty === void 0 ? null : Number(row.ai_difficulty),
+    aiMinMinutes: row.ai_min_minutes === null || row.ai_min_minutes === void 0 ? null : Number(row.ai_min_minutes),
+    aiMaxMinutes: row.ai_max_minutes === null || row.ai_max_minutes === void 0 ? null : Number(row.ai_max_minutes),
+    aiAssignmentType: row.ai_assignment_type ? String(row.ai_assignment_type) : null,
+    aiConfidence: row.ai_confidence ?? null,
+    aiReason: row.ai_reason ? String(row.ai_reason) : null,
+    aiModel: row.ai_model ? String(row.ai_model) : null,
+    aiEstimationVersion: row.ai_estimation_version ? String(row.ai_estimation_version) : null,
+    aiEstimatedAt: row.ai_estimated_at ? String(row.ai_estimated_at) : null,
+    studentDifficulty: row.student_difficulty === null || row.student_difficulty === void 0 ? null : Number(row.student_difficulty),
+    studentMinMinutes: row.student_min_minutes === null || row.student_min_minutes === void 0 ? null : Number(row.student_min_minutes),
+    studentMaxMinutes: row.student_max_minutes === null || row.student_max_minutes === void 0 ? null : Number(row.student_max_minutes),
+    studentOverriddenAt: row.student_overridden_at ? String(row.student_overridden_at) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  };
+}
+var SupabaseSchoolRepository = class {
+  constructor(supabaseUrl, serviceRoleKey) {
+    this.client = createClient5(supabaseUrl, serviceRoleKey, {
+      auth: { persistSession: false, autoRefreshToken: false }
+    });
+  }
+  async verifyOwnedConnection(connectionId, userId) {
+    const { data, error } = await this.client.from("lms_connections").select("id").eq("id", connectionId).eq("user_id", userId).maybeSingle();
+    if (error) {
+      throw classifySupabaseError("Failed to verify LMS connection", error);
+    }
+    if (!data) {
+      throw new SchoolNotFoundError("LMS connection not found.");
+    }
+  }
+  async verifyOwnedCourse(courseId, userId, connectionId) {
+    let query = this.client.from("school_courses").select("*").eq("id", courseId).eq("user_id", userId);
+    if (connectionId) {
+      query = query.eq("connection_id", connectionId);
+    }
+    const { data, error } = await query.maybeSingle();
+    if (error) {
+      throw classifySupabaseError("Failed to verify course ownership", error);
+    }
+    if (!data) {
+      throw new SchoolNotFoundError("Course not found.");
+    }
+    return mapCourse(data);
+  }
+  async getConnectionForUser(userId, provider = "canvas") {
+    const { data, error } = await this.client.from("lms_connections").select(PUBLIC_CONNECTION_COLUMNS).eq("user_id", userId).eq("provider", provider).neq("connection_status", "disconnected").maybeSingle();
+    if (error) {
+      throw classifySupabaseError("Failed to load LMS connection", error);
+    }
+    return data ? mapPublicConnection(data) : null;
+  }
+  async getConnectionWithSecretForUser(userId, provider = "canvas") {
+    const { data, error } = await this.client.from("lms_connections").select(SECRET_CONNECTION_COLUMNS).eq("user_id", userId).eq("provider", provider).neq("connection_status", "disconnected").maybeSingle();
+    if (error) {
+      throw classifySupabaseError("Failed to load LMS credential state", error);
+    }
+    if (!data) return null;
+    const mapped = mapSecretConnection(data);
+    if (!mapped.tokenCiphertext) return null;
+    return mapped;
+  }
+  async upsertConnection(input) {
+    const provider = input.provider ?? "canvas";
+    const { data: existing, error: fetchErr } = await this.client.from("lms_connections").select("id, institution_origin").eq("user_id", input.userId).eq("provider", provider).maybeSingle();
+    if (fetchErr) {
+      throw classifySupabaseError("Failed to inspect existing LMS connection", fetchErr);
+    }
+    if (existing && existing.institution_origin !== input.institutionOrigin) {
+      const { error: cleanupErr } = await this.client.from("school_courses").delete().eq("connection_id", existing.id).eq("user_id", input.userId);
+      if (cleanupErr) {
+        throw classifySupabaseError("Failed to clear old institution course cache", cleanupErr);
+      }
+    }
+    const { data, error } = await this.client.from("lms_connections").upsert(
+      {
+        user_id: input.userId,
+        provider,
+        institution_origin: input.institutionOrigin,
+        credential_mode: input.credentialMode,
+        token_ciphertext: input.tokenCiphertext,
+        token_iv: input.tokenIv,
+        token_auth_tag: input.tokenAuthTag,
+        encryption_key_version: input.encryptionKeyVersion,
+        connection_status: input.connectionStatus ?? "connected",
+        canvas_user_display_name: input.canvasUserDisplayName ?? null,
+        last_sync_error_code: null
+      },
+      { onConflict: "user_id,provider" }
+    ).select(PUBLIC_CONNECTION_COLUMNS).single();
+    if (error || !data) {
+      throw classifySupabaseError("Failed to save LMS connection", error);
+    }
+    return mapPublicConnection(data);
+  }
+  async updateConnectionSyncState(input) {
+    const patch = {};
+    if (input.connectionStatus !== void 0) patch.connection_status = input.connectionStatus;
+    if (input.lastSyncStartedAt !== void 0)
+      patch.last_sync_started_at = input.lastSyncStartedAt;
+    if (input.lastSyncCompletedAt !== void 0)
+      patch.last_sync_completed_at = input.lastSyncCompletedAt;
+    if (input.lastSyncStatus !== void 0) patch.last_sync_status = input.lastSyncStatus;
+    if (input.lastSyncErrorCode !== void 0)
+      patch.last_sync_error_code = input.lastSyncErrorCode;
+    if (Object.keys(patch).length === 0) {
+      const { data: data2, error: error2 } = await this.client.from("lms_connections").select(PUBLIC_CONNECTION_COLUMNS).eq("id", input.connectionId).eq("user_id", input.userId).maybeSingle();
+      if (error2) throw classifySupabaseError("Failed to read LMS connection", error2);
+      return data2 ? mapPublicConnection(data2) : null;
+    }
+    const { data, error } = await this.client.from("lms_connections").update(patch).eq("id", input.connectionId).eq("user_id", input.userId).select(PUBLIC_CONNECTION_COLUMNS).maybeSingle();
+    if (error) {
+      throw classifySupabaseError("Failed to update LMS sync state", error);
+    }
+    return data ? mapPublicConnection(data) : null;
+  }
+  async updateAiPreferences(input) {
+    const patch = {};
+    if (input.aiEstimatesEnabled !== void 0) {
+      patch.ai_estimates_enabled = input.aiEstimatesEnabled;
+    }
+    if (input.aiDisclosureAcknowledgedAt !== void 0) {
+      patch.ai_disclosure_acknowledged_at = input.aiDisclosureAcknowledgedAt;
+    }
+    if (Object.keys(patch).length === 0) {
+      return this.getConnectionForUser(input.userId, input.provider ?? "canvas");
+    }
+    const { data, error } = await this.client.from("lms_connections").update(patch).eq("user_id", input.userId).eq("provider", input.provider ?? "canvas").select(PUBLIC_CONNECTION_COLUMNS).maybeSingle();
+    if (error) {
+      throw classifySupabaseError("Failed to update School AI preferences", error);
+    }
+    return data ? mapPublicConnection(data) : null;
+  }
+  async disconnectConnection(input) {
+    const provider = input.provider ?? "canvas";
+    const purgeCache = input.purgeCache ?? true;
+    const { data: existing, error: findErr } = await this.client.from("lms_connections").select("id").eq("user_id", input.userId).eq("provider", provider).maybeSingle();
+    if (findErr) {
+      throw classifySupabaseError("Failed to locate LMS connection for disconnect", findErr);
+    }
+    if (!existing) {
+      return { disconnected: false, purgedCache: false };
+    }
+    if (purgeCache) {
+      const { error: delErr } = await this.client.from("lms_connections").delete().eq("id", existing.id).eq("user_id", input.userId);
+      if (delErr) {
+        throw classifySupabaseError("Failed to disconnect and purge LMS cache", delErr);
+      }
+      return { disconnected: true, purgedCache: true };
+    }
+    const { error: scrubErr } = await this.client.from("lms_connections").update({
+      token_ciphertext: "",
+      token_iv: "",
+      token_auth_tag: "",
+      encryption_key_version: "scrubbed",
+      connection_status: "disconnected",
+      last_sync_error_code: null
+    }).eq("id", existing.id).eq("user_id", input.userId);
+    if (scrubErr) {
+      throw classifySupabaseError("Failed to scrub disconnected LMS credentials", scrubErr);
+    }
+    return { disconnected: true, purgedCache: false };
+  }
+  async createSyncRun(input) {
+    await this.verifyOwnedConnection(input.connectionId, input.userId);
+    const { data, error } = await this.client.from("lms_sync_runs").insert({
+      connection_id: input.connectionId,
+      user_id: input.userId,
+      status: "running",
+      started_at: (/* @__PURE__ */ new Date()).toISOString(),
+      resource_results_json: {}
+    }).select("*").single();
+    if (error || !data) {
+      throw classifySupabaseError("Failed to create sync run", error);
+    }
+    return mapSyncRun(data);
+  }
+  async completeSyncRun(input) {
+    const { data, error } = await this.client.from("lms_sync_runs").update({
+      status: input.status,
+      resource_results_json: input.resourceResults,
+      safe_error_summary: input.safeErrorSummary ?? null,
+      completed_at: input.completedAt ?? (/* @__PURE__ */ new Date()).toISOString()
+    }).eq("id", input.runId).eq("user_id", input.userId).select("*").maybeSingle();
+    if (error) {
+      throw classifySupabaseError("Failed to complete sync run", error);
+    }
+    return data ? mapSyncRun(data) : null;
+  }
+  async getLatestSyncRunForUser(userId, connectionId) {
+    let query = this.client.from("lms_sync_runs").select("*").eq("user_id", userId).order("started_at", { ascending: false }).limit(1);
+    if (connectionId) {
+      query = query.eq("connection_id", connectionId);
+    }
+    const { data, error } = await query.maybeSingle();
+    if (error) {
+      throw classifySupabaseError("Failed to read latest sync run", error);
+    }
+    return data ? mapSyncRun(data) : null;
+  }
+  async upsertCourses(input) {
+    await this.verifyOwnedConnection(input.connectionId, input.userId);
+    const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+    let upserted = [];
+    if (input.courses.length > 0) {
+      const payload = input.courses.map((item) => {
+        const row = {
+          connection_id: input.connectionId,
+          user_id: input.userId,
+          canvas_id: item.canvasId,
+          name: item.name,
+          course_code: item.courseCode ?? null,
+          term_name: item.termName ?? null,
+          section_name: item.sectionName ?? null,
+          workflow_state: item.workflowState ?? "available",
+          time_zone: item.timeZone ?? null,
+          course_color: item.courseColor ?? null,
+          course_image_url: item.courseImageUrl ?? null,
+          source_url: item.sourceUrl ?? null,
+          provider_data_json: item.providerData ?? {},
+          is_removed_upstream: false,
+          last_synced_at: now
+        };
+        if (item.syllabusHtmlSanitized !== void 0) {
+          row.syllabus_html_sanitized = item.syllabusHtmlSanitized;
+        }
+        return row;
+      });
+      const { data, error } = await this.client.from("school_courses").upsert(payload, { onConflict: "connection_id,canvas_id" }).select("*");
+      if (error) {
+        throw classifySupabaseError("Failed to upsert courses", error);
+      }
+      upserted = (data ?? []).map(mapCourse);
+    }
+    if (input.markMissingRemoved) {
+      const incoming = new Set(input.courses.map((c) => c.canvasId));
+      const { data: existingRows, error: listErr } = await this.client.from("school_courses").select("id, canvas_id").eq("connection_id", input.connectionId).eq("user_id", input.userId).eq("is_removed_upstream", false);
+      if (listErr) {
+        throw classifySupabaseError("Failed to reconcile removed courses", listErr);
+      }
+      const staleIds = (existingRows ?? []).filter((r) => !incoming.has(String(r.canvas_id))).map((r) => String(r.id));
+      if (staleIds.length > 0) {
+        const { error: markErr } = await this.client.from("school_courses").update({ is_removed_upstream: true }).eq("user_id", input.userId).in("id", staleIds);
+        if (markErr) {
+          throw classifySupabaseError("Failed to mark removed courses", markErr);
+        }
+      }
+    }
+    return upserted;
+  }
+  async upsertAssignments(input) {
+    await this.verifyOwnedCourse(input.courseId, input.userId, input.connectionId);
+    const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+    let upserted = [];
+    if (input.assignments.length > 0) {
+      const payload = input.assignments.map((item) => ({
+        connection_id: input.connectionId,
+        course_id: input.courseId,
+        user_id: input.userId,
+        canvas_id: item.canvasId,
+        course_canvas_id: item.courseCanvasId,
+        title: item.title,
+        description_html_sanitized: item.descriptionHtmlSanitized ?? null,
+        description_excerpt: item.descriptionExcerpt ?? null,
+        due_at: item.dueAt ?? null,
+        due_at_raw: item.dueAtRaw ?? null,
+        assignment_type: item.assignmentType ?? "unspecified",
+        submission_state: item.submissionState ?? "unsubmitted",
+        is_completed: item.isCompleted ?? false,
+        points_possible: item.pointsPossible ?? null,
+        source_url: item.sourceUrl ?? null,
+        provider_data_json: item.providerData ?? {},
+        is_removed_upstream: false,
+        last_synced_at: now
+      }));
+      const { data, error } = await this.client.from("school_assignments").upsert(payload, { onConflict: "connection_id,canvas_id" }).select("*");
+      if (error) {
+        throw classifySupabaseError("Failed to upsert assignments", error);
+      }
+      upserted = (data ?? []).map(mapAssignment);
+    }
+    if (input.markMissingRemoved) {
+      const incoming = new Set(input.assignments.map((a) => a.canvasId));
+      const { data: existingRows, error: listErr } = await this.client.from("school_assignments").select("id, canvas_id").eq("connection_id", input.connectionId).eq("course_id", input.courseId).eq("user_id", input.userId).eq("is_removed_upstream", false);
+      if (listErr) {
+        throw classifySupabaseError("Failed to reconcile removed assignments", listErr);
+      }
+      const staleIds = (existingRows ?? []).filter((r) => !incoming.has(String(r.canvas_id))).map((r) => String(r.id));
+      if (staleIds.length > 0) {
+        const { error: markErr } = await this.client.from("school_assignments").update({ is_removed_upstream: true }).eq("user_id", input.userId).in("id", staleIds);
+        if (markErr) {
+          throw classifySupabaseError("Failed to mark removed assignments", markErr);
+        }
+      }
+    }
+    return upserted;
+  }
+  async upsertModulesAndItems(input) {
+    await this.verifyOwnedCourse(input.courseId, input.userId, input.connectionId);
+    const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+    let upsertedModules = [];
+    if (input.modules.length > 0) {
+      const modPayload = input.modules.map((m) => ({
+        connection_id: input.connectionId,
+        course_id: input.courseId,
+        user_id: input.userId,
+        canvas_id: m.canvasId,
+        course_canvas_id: m.courseCanvasId,
+        position: m.position,
+        name: m.name,
+        workflow_state: m.workflowState ?? null,
+        items_count: m.itemsCount ?? 0,
+        source_url: m.sourceUrl ?? null,
+        provider_data_json: m.providerData ?? {},
+        is_removed_upstream: false,
+        last_synced_at: now
+      }));
+      const { data: modData, error: modErr } = await this.client.from("school_modules").upsert(modPayload, { onConflict: "connection_id,canvas_id" }).select("*");
+      if (modErr) {
+        throw classifySupabaseError("Failed to upsert modules", modErr);
+      }
+      upsertedModules = (modData ?? []).map(mapModule);
+    }
+    const moduleIdMap = new Map(upsertedModules.map((m) => [m.canvasId, m.id]));
+    if (input.items.some((it) => !moduleIdMap.has(it.moduleCanvasId))) {
+      const { data: allCourseMods } = await this.client.from("school_modules").select("id, canvas_id").eq("connection_id", input.connectionId).eq("course_id", input.courseId).eq("user_id", input.userId);
+      for (const row of allCourseMods ?? []) {
+        moduleIdMap.set(String(row.canvas_id), String(row.id));
+      }
+    }
+    let upsertedItems = [];
+    const itemPayload = input.items.filter((it) => moduleIdMap.has(it.moduleCanvasId)).map((it) => ({
+      connection_id: input.connectionId,
+      course_id: input.courseId,
+      module_id: moduleIdMap.get(it.moduleCanvasId),
+      user_id: input.userId,
+      canvas_id: it.canvasId,
+      course_canvas_id: it.courseCanvasId,
+      module_canvas_id: it.moduleCanvasId,
+      position: it.position,
+      title: it.title,
+      item_type: it.itemType,
+      content_canvas_id: it.contentCanvasId ?? null,
+      page_url_slug: it.pageUrlSlug ?? null,
+      external_url: it.externalUrl ?? null,
+      source_url: it.sourceUrl ?? null,
+      provider_data_json: it.providerData ?? {},
+      is_removed_upstream: false,
+      last_synced_at: now
+    }));
+    if (itemPayload.length > 0) {
+      const { data: itemData, error: itemErr } = await this.client.from("school_module_items").upsert(itemPayload, { onConflict: "connection_id,module_canvas_id,canvas_id" }).select("*");
+      if (itemErr) {
+        throw classifySupabaseError("Failed to upsert module items", itemErr);
+      }
+      upsertedItems = (itemData ?? []).map(mapModuleItem);
+    }
+    if (input.markMissingRemoved) {
+      const incomingModIds = new Set(input.modules.map((m) => m.canvasId));
+      const { data: existingMods } = await this.client.from("school_modules").select("id, canvas_id").eq("connection_id", input.connectionId).eq("course_id", input.courseId).eq("user_id", input.userId).eq("is_removed_upstream", false);
+      const staleModIds = (existingMods ?? []).filter((m) => !incomingModIds.has(String(m.canvas_id))).map((m) => String(m.id));
+      if (staleModIds.length > 0) {
+        await this.client.from("school_modules").update({ is_removed_upstream: true }).eq("user_id", input.userId).in("id", staleModIds);
+      }
+      const incomingItemKeys = new Set(
+        input.items.map((it) => `${it.moduleCanvasId}::${it.canvasId}`)
+      );
+      const { data: existingItems } = await this.client.from("school_module_items").select("id, module_canvas_id, canvas_id").eq("connection_id", input.connectionId).eq("course_id", input.courseId).eq("user_id", input.userId).eq("is_removed_upstream", false);
+      const staleItemIds = (existingItems ?? []).filter((it) => !incomingItemKeys.has(`${it.module_canvas_id}::${it.canvas_id}`)).map((it) => String(it.id));
+      if (staleItemIds.length > 0) {
+        await this.client.from("school_module_items").update({ is_removed_upstream: true }).eq("user_id", input.userId).in("id", staleItemIds);
+      }
+    }
+    return { modules: upsertedModules, items: upsertedItems };
+  }
+  async upsertPages(input) {
+    await this.verifyOwnedCourse(input.courseId, input.userId, input.connectionId);
+    const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+    let upserted = [];
+    if (input.pages.length > 0) {
+      const payload = input.pages.map((p) => {
+        const row = {
+          connection_id: input.connectionId,
+          course_id: input.courseId,
+          user_id: input.userId,
+          canvas_id: p.canvasId,
+          course_canvas_id: p.courseCanvasId,
+          url_slug: p.urlSlug,
+          title: p.title,
+          updated_at_lms: p.updatedAtLms ?? null,
+          source_url: p.sourceUrl ?? null,
+          provider_data_json: p.providerData ?? {},
+          is_removed_upstream: false,
+          last_synced_at: now
+        };
+        if (p.bodyHtmlSanitized !== void 0) {
+          row.body_html_sanitized = p.bodyHtmlSanitized;
+        }
+        return row;
+      });
+      const { data, error } = await this.client.from("school_pages").upsert(payload, { onConflict: "connection_id,course_canvas_id,canvas_id" }).select("*");
+      if (error) {
+        throw classifySupabaseError("Failed to upsert course pages", error);
+      }
+      upserted = (data ?? []).map(mapPage);
+    }
+    if (input.markMissingRemoved) {
+      const incoming = new Set(input.pages.map((p) => `${p.courseCanvasId}::${p.canvasId}`));
+      const { data: existingRows } = await this.client.from("school_pages").select("id, course_canvas_id, canvas_id").eq("connection_id", input.connectionId).eq("course_id", input.courseId).eq("user_id", input.userId).eq("is_removed_upstream", false);
+      const staleIds = (existingRows ?? []).filter((r) => !incoming.has(`${r.course_canvas_id}::${r.canvas_id}`)).map((r) => String(r.id));
+      if (staleIds.length > 0) {
+        await this.client.from("school_pages").update({ is_removed_upstream: true }).eq("user_id", input.userId).in("id", staleIds);
+      }
+    }
+    return upserted;
+  }
+  async upsertFiles(input) {
+    await this.verifyOwnedCourse(input.courseId, input.userId, input.connectionId);
+    const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+    let upserted = [];
+    if (input.files.length > 0) {
+      const payload = input.files.map((f) => ({
+        connection_id: input.connectionId,
+        course_id: input.courseId,
+        user_id: input.userId,
+        canvas_id: f.canvasId,
+        course_canvas_id: f.courseCanvasId,
+        display_name: f.displayName,
+        content_type: f.contentType ?? null,
+        size_bytes: f.sizeBytes ?? null,
+        folder_path: f.folderPath ?? null,
+        access_state: f.accessState ?? "available",
+        updated_at_lms: f.updatedAtLms ?? null,
+        source_url: f.sourceUrl ?? null,
+        provider_data_json: f.providerData ?? {},
+        is_removed_upstream: false,
+        last_synced_at: now
+      }));
+      const { data, error } = await this.client.from("school_files").upsert(payload, { onConflict: "connection_id,canvas_id" }).select("*");
+      if (error) {
+        throw classifySupabaseError("Failed to upsert course files", error);
+      }
+      upserted = (data ?? []).map(mapFile);
+    }
+    if (input.markMissingRemoved) {
+      const incoming = new Set(input.files.map((f) => f.canvasId));
+      const { data: existingRows } = await this.client.from("school_files").select("id, canvas_id").eq("connection_id", input.connectionId).eq("course_id", input.courseId).eq("user_id", input.userId).eq("is_removed_upstream", false);
+      const staleIds = (existingRows ?? []).filter((r) => !incoming.has(String(r.canvas_id))).map((r) => String(r.id));
+      if (staleIds.length > 0) {
+        await this.client.from("school_files").update({ is_removed_upstream: true }).eq("user_id", input.userId).in("id", staleIds);
+      }
+    }
+    return upserted;
+  }
+  async upsertAnnouncements(input) {
+    await this.verifyOwnedCourse(input.courseId, input.userId, input.connectionId);
+    const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+    let upserted = [];
+    if (input.announcements.length > 0) {
+      const payload = input.announcements.map((a) => ({
+        connection_id: input.connectionId,
+        course_id: input.courseId,
+        user_id: input.userId,
+        canvas_id: a.canvasId,
+        course_canvas_id: a.courseCanvasId,
+        title: a.title,
+        body_html_sanitized: a.bodyHtmlSanitized ?? null,
+        body_excerpt: a.bodyExcerpt ?? null,
+        posted_at: a.postedAt ?? null,
+        source_url: a.sourceUrl ?? null,
+        provider_data_json: a.providerData ?? {},
+        is_removed_upstream: false,
+        last_synced_at: now
+      }));
+      const { data, error } = await this.client.from("school_announcements").upsert(payload, { onConflict: "connection_id,canvas_id" }).select("*");
+      if (error) {
+        throw classifySupabaseError("Failed to upsert announcements", error);
+      }
+      upserted = (data ?? []).map(mapAnnouncement);
+    }
+    if (input.markMissingRemoved) {
+      const incoming = new Set(input.announcements.map((a) => a.canvasId));
+      const { data: existingRows } = await this.client.from("school_announcements").select("id, canvas_id").eq("connection_id", input.connectionId).eq("course_id", input.courseId).eq("user_id", input.userId).eq("is_removed_upstream", false);
+      const staleIds = (existingRows ?? []).filter((r) => !incoming.has(String(r.canvas_id))).map((r) => String(r.id));
+      if (staleIds.length > 0) {
+        await this.client.from("school_announcements").update({ is_removed_upstream: true }).eq("user_id", input.userId).in("id", staleIds);
+      }
+    }
+    return upserted;
+  }
+  async upsertExternalLinks(input) {
+    await this.verifyOwnedCourse(input.courseId, input.userId, input.connectionId);
+    const now = input.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+    let upserted = [];
+    if (input.links.length > 0) {
+      const payload = input.links.map((l) => ({
+        connection_id: input.connectionId,
+        course_id: input.courseId,
+        user_id: input.userId,
+        canvas_id: l.canvasId,
+        course_canvas_id: l.courseCanvasId,
+        title: l.title,
+        destination_url: l.destinationUrl,
+        origin_kind: l.originKind,
+        source_url: l.sourceUrl ?? null,
+        provider_data_json: l.providerData ?? {},
+        is_removed_upstream: false,
+        last_synced_at: now
+      }));
+      const { data, error } = await this.client.from("school_external_links").upsert(payload, { onConflict: "connection_id,course_canvas_id,canvas_id" }).select("*");
+      if (error) {
+        throw classifySupabaseError("Failed to upsert external links", error);
+      }
+      upserted = (data ?? []).map(mapExternalLink);
+    }
+    if (input.markMissingRemoved) {
+      const incoming = new Set(input.links.map((l) => `${l.courseCanvasId}::${l.canvasId}`));
+      const { data: existingRows } = await this.client.from("school_external_links").select("id, course_canvas_id, canvas_id").eq("connection_id", input.connectionId).eq("course_id", input.courseId).eq("user_id", input.userId).eq("is_removed_upstream", false);
+      const staleIds = (existingRows ?? []).filter((r) => !incoming.has(`${r.course_canvas_id}::${r.canvas_id}`)).map((r) => String(r.id));
+      if (staleIds.length > 0) {
+        await this.client.from("school_external_links").update({ is_removed_upstream: true }).eq("user_id", input.userId).in("id", staleIds);
+      }
+    }
+    return upserted;
+  }
+  async listCoursesForUser(userId) {
+    const { data, error } = await this.client.from("school_courses").select("*").eq("user_id", userId).eq("is_removed_upstream", false).order("name", { ascending: true });
+    if (error) {
+      throw classifySupabaseError("Failed to list School courses", error);
+    }
+    return (data ?? []).map(mapCourse);
+  }
+  async getCourseByIdForUser(courseId, userId) {
+    const { data, error } = await this.client.from("school_courses").select("*").eq("id", courseId).eq("user_id", userId).eq("is_removed_upstream", false).maybeSingle();
+    if (error) {
+      throw classifySupabaseError("Failed to load School course", error);
+    }
+    return data ? mapCourse(data) : null;
+  }
+  async listAssignmentsForUser(userId, filters = {}) {
+    let assignQuery = this.client.from("school_assignments").select("*").eq("user_id", userId);
+    if (!filters.includeRemoved) {
+      assignQuery = assignQuery.eq("is_removed_upstream", false);
+    }
+    if (filters.courseId) {
+      assignQuery = assignQuery.eq("course_id", filters.courseId);
+    }
+    const [{ data: assignRows, error: assignErr }, { data: courseRows, error: courseErr }, { data: estRows, error: estErr }] = await Promise.all([
+      assignQuery,
+      this.client.from("school_courses").select("*").eq("user_id", userId),
+      this.client.from("school_assignment_estimates").select("*").eq("user_id", userId)
+    ]);
+    if (assignErr) throw classifySupabaseError("Failed to list assignments", assignErr);
+    if (courseErr) throw classifySupabaseError("Failed to load courses for assignments", courseErr);
+    if (estErr) throw classifySupabaseError("Failed to load assignment estimates", estErr);
+    const courseMap = new Map(
+      (courseRows ?? []).map((c) => {
+        const mapped = mapCourse(c);
+        return [mapped.id, mapped];
+      })
+    );
+    const estimateMap = new Map(
+      (estRows ?? []).map((e) => {
+        const mapped = mapEstimate(e);
+        return [mapped.assignmentId, mapped];
+      })
+    );
+    const results = [];
+    for (const raw of assignRows ?? []) {
+      const a = mapAssignment(raw);
+      const course = courseMap.get(a.courseId);
+      if (!filters.includeRemoved && course?.isRemovedUpstream) continue;
+      results.push({
+        ...a,
+        courseName: course?.name ?? "Unknown course",
+        courseCode: course?.courseCode ?? null,
+        courseTimeZone: course?.timeZone ?? null,
+        estimate: estimateMap.get(a.id) ?? null
+      });
+    }
+    return results;
+  }
+  async getAssignmentByIdForUser(assignmentId, userId) {
+    const { data: assignRow, error: assignErr } = await this.client.from("school_assignments").select("*").eq("id", assignmentId).eq("user_id", userId).eq("is_removed_upstream", false).maybeSingle();
+    if (assignErr) {
+      throw classifySupabaseError("Failed to load assignment", assignErr);
+    }
+    if (!assignRow) return null;
+    const assignment = mapAssignment(assignRow);
+    const course = await this.getCourseByIdForUser(assignment.courseId, userId);
+    if (!course) return null;
+    const { data: estRow, error: estErr } = await this.client.from("school_assignment_estimates").select("*").eq("assignment_id", assignment.id).eq("user_id", userId).maybeSingle();
+    if (estErr) {
+      throw classifySupabaseError("Failed to load assignment estimate", estErr);
+    }
+    return {
+      ...assignment,
+      courseName: course.name,
+      courseCode: course.courseCode,
+      courseTimeZone: course.timeZone,
+      estimate: estRow ? mapEstimate(estRow) : null
+    };
+  }
+  async getCourseMaterialsForUser(courseId, userId) {
+    const course = await this.getCourseByIdForUser(courseId, userId);
+    if (!course) return null;
+    const [
+      modRes,
+      itemRes,
+      pageRes,
+      fileRes,
+      annRes,
+      linkRes,
+      assignments,
+      linkedGroups
+    ] = await Promise.all([
+      this.client.from("school_modules").select("*").eq("course_id", courseId).eq("user_id", userId).eq("is_removed_upstream", false).order("position", { ascending: true }),
+      this.client.from("school_module_items").select("*").eq("course_id", courseId).eq("user_id", userId).eq("is_removed_upstream", false).order("position", { ascending: true }),
+      this.client.from("school_pages").select("*").eq("course_id", courseId).eq("user_id", userId).eq("is_removed_upstream", false).order("title", { ascending: true }),
+      this.client.from("school_files").select("*").eq("course_id", courseId).eq("user_id", userId).eq("is_removed_upstream", false).order("display_name", { ascending: true }),
+      this.client.from("school_announcements").select("*").eq("course_id", courseId).eq("user_id", userId).eq("is_removed_upstream", false).order("posted_at", { ascending: false }),
+      this.client.from("school_external_links").select("*").eq("course_id", courseId).eq("user_id", userId).eq("is_removed_upstream", false).order("title", { ascending: true }),
+      this.listAssignmentsForUser(userId, { courseId }),
+      this.listLinkedGroupsForCourse(courseId, userId)
+    ]);
+    if (modRes.error) throw classifySupabaseError("Failed to load modules", modRes.error);
+    if (itemRes.error) throw classifySupabaseError("Failed to load module items", itemRes.error);
+    if (pageRes.error) throw classifySupabaseError("Failed to load course pages", pageRes.error);
+    if (fileRes.error) throw classifySupabaseError("Failed to load course files", fileRes.error);
+    if (annRes.error) throw classifySupabaseError("Failed to load announcements", annRes.error);
+    if (linkRes.error) throw classifySupabaseError("Failed to load external links", linkRes.error);
+    const itemsByModuleId = /* @__PURE__ */ new Map();
+    for (const rawItem of itemRes.data ?? []) {
+      const mapped = mapModuleItem(rawItem);
+      const list = itemsByModuleId.get(mapped.moduleId) ?? [];
+      list.push(mapped);
+      itemsByModuleId.set(mapped.moduleId, list);
+    }
+    const modules = (modRes.data ?? []).map((rawMod) => {
+      const mod = mapModule(rawMod);
+      return {
+        ...mod,
+        items: itemsByModuleId.get(mod.id) ?? []
+      };
+    });
+    return {
+      course,
+      modules,
+      pages: (pageRes.data ?? []).map(mapPage),
+      files: (fileRes.data ?? []).map(mapFile),
+      announcements: (annRes.data ?? []).map(mapAnnouncement),
+      externalLinks: (linkRes.data ?? []).map(mapExternalLink),
+      assignments,
+      linkedGroups
+    };
+  }
+  async getFileByIdForUser(fileId, userId) {
+    const { data, error } = await this.client.from("school_files").select("*").eq("id", fileId).eq("user_id", userId).eq("is_removed_upstream", false).maybeSingle();
+    if (error) {
+      throw classifySupabaseError("Failed to load School file record", error);
+    }
+    return data ? mapFile(data) : null;
+  }
+  async recordCourseVisit(input) {
+    await this.verifyOwnedCourse(input.courseId, input.userId);
+    const { error } = await this.client.from("school_course_visits").upsert(
+      {
+        user_id: input.userId,
+        course_id: input.courseId,
+        last_visited_at: input.visitedAt ?? (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { onConflict: "user_id,course_id" }
+    );
+    if (error) {
+      throw classifySupabaseError("Failed to record course visit", error);
+    }
+  }
+  async listRecentlyVisitedCourses(userId, limit = 3) {
+    const [{ data: visits, error: visitErr }, courses] = await Promise.all([
+      this.client.from("school_course_visits").select("course_id, last_visited_at").eq("user_id", userId).order("last_visited_at", { ascending: false }).limit(Math.max(1, limit * 2)),
+      this.listCoursesForUser(userId)
+    ]);
+    if (visitErr) {
+      throw classifySupabaseError("Failed to load recently visited courses", visitErr);
+    }
+    const courseMap = new Map(courses.map((c) => [c.id, c]));
+    const result = [];
+    for (const v of visits ?? []) {
+      const course = courseMap.get(String(v.course_id));
+      if (!course) continue;
+      result.push({
+        course,
+        lastVisitedAt: String(v.last_visited_at)
+      });
+      if (result.length >= limit) break;
+    }
+    return result;
+  }
+  async upsertAiAssignmentEstimate(input) {
+    const existingAssign = await this.getAssignmentByIdForUser(input.assignmentId, input.userId);
+    if (!existingAssign) {
+      throw new SchoolNotFoundError("Assignment not found.");
+    }
+    const { data, error } = await this.client.from("school_assignment_estimates").upsert(
+      {
+        assignment_id: input.assignmentId,
+        user_id: input.userId,
+        ai_difficulty: input.difficulty,
+        ai_min_minutes: input.minMinutes,
+        ai_max_minutes: input.maxMinutes,
+        ai_assignment_type: input.assignmentType,
+        ai_confidence: input.confidence,
+        ai_reason: input.reason,
+        ai_model: input.model,
+        ai_estimation_version: input.estimationVersion,
+        ai_estimated_at: input.estimatedAt ?? (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { onConflict: "assignment_id" }
+    ).select("*").single();
+    if (error || !data) {
+      throw classifySupabaseError("Failed to save AI assignment estimate", error);
+    }
+    return mapEstimate(data);
+  }
+  async upsertStudentEstimateOverride(input) {
+    const existingAssign = await this.getAssignmentByIdForUser(input.assignmentId, input.userId);
+    if (!existingAssign) {
+      throw new SchoolNotFoundError("Assignment not found.");
+    }
+    const { data, error } = await this.client.from("school_assignment_estimates").upsert(
+      {
+        assignment_id: input.assignmentId,
+        user_id: input.userId,
+        student_difficulty: input.difficulty,
+        student_min_minutes: input.minMinutes,
+        student_max_minutes: input.maxMinutes,
+        student_overridden_at: input.overriddenAt ?? (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { onConflict: "assignment_id" }
+    ).select("*").single();
+    if (error || !data) {
+      throw classifySupabaseError("Failed to save student estimate override", error);
+    }
+    return mapEstimate(data);
+  }
+  async clearStudentEstimateOverride(input) {
+    const { data, error } = await this.client.from("school_assignment_estimates").update({
+      student_difficulty: null,
+      student_min_minutes: null,
+      student_max_minutes: null,
+      student_overridden_at: null
+    }).eq("assignment_id", input.assignmentId).eq("user_id", input.userId).select("*").maybeSingle();
+    if (error) {
+      throw classifySupabaseError("Failed to clear student estimate override", error);
+    }
+    return data ? mapEstimate(data) : null;
+  }
+  async listLinkedGroupsForCourse(courseId, userId) {
+    const course = await this.getCourseByIdForUser(courseId, userId);
+    if (!course) return [];
+    const [{ data: linkRows, error: linkErr }, { data: groupRows, error: groupErr }] = await Promise.all([
+      this.client.from("school_course_note_groups").select("id, user_id, course_id, group_id, created_at").eq("course_id", courseId).eq("user_id", userId),
+      this.client.from("groups").select("id, name").eq("user_id", userId)
+    ]);
+    if (linkErr) throw classifySupabaseError("Failed to list linked groups", linkErr);
+    if (groupErr) throw classifySupabaseError("Failed to load study groups", groupErr);
+    const groupNames = new Map(
+      (groupRows ?? []).map((g) => [String(g.id), String(g.name)])
+    );
+    return (linkRows ?? []).filter((l) => groupNames.has(String(l.group_id))).map((l) => ({
+      id: String(l.id),
+      userId: String(l.user_id),
+      courseId: course.id,
+      courseName: course.name,
+      courseCode: course.courseCode,
+      groupId: String(l.group_id),
+      groupName: groupNames.get(String(l.group_id)),
+      createdAt: String(l.created_at)
+    })).sort((a, b) => a.groupName.localeCompare(b.groupName));
+  }
+  async listAllCourseGroupLinksForUser(userId) {
+    const [courses, { data: linkRows, error: linkErr }, { data: groupRows, error: groupErr }] = await Promise.all([
+      this.listCoursesForUser(userId),
+      this.client.from("school_course_note_groups").select("id, user_id, course_id, group_id, created_at").eq("user_id", userId),
+      this.client.from("groups").select("id, name").eq("user_id", userId)
+    ]);
+    if (linkErr) throw classifySupabaseError("Failed to list course group links", linkErr);
+    if (groupErr) throw classifySupabaseError("Failed to load study groups", groupErr);
+    const courseMap = new Map(courses.map((c) => [c.id, c]));
+    const groupMap = new Map((groupRows ?? []).map((g) => [String(g.id), String(g.name)]));
+    return (linkRows ?? []).filter((l) => courseMap.has(String(l.course_id)) && groupMap.has(String(l.group_id))).map((l) => {
+      const course = courseMap.get(String(l.course_id));
+      const groupName = groupMap.get(String(l.group_id));
+      return {
+        id: String(l.id),
+        userId: String(l.user_id),
+        courseId: course.id,
+        courseName: course.name,
+        courseCode: course.courseCode,
+        groupId: String(l.group_id),
+        groupName,
+        createdAt: String(l.created_at)
+      };
+    }).sort((a, b) => a.courseName.localeCompare(b.courseName) || a.groupName.localeCompare(b.groupName));
+  }
+  async linkCourseToGroup(input) {
+    const course = await this.verifyOwnedCourse(input.courseId, input.userId);
+    if (course.isRemovedUpstream) {
+      throw new SchoolNotFoundError("Course not found.");
+    }
+    const { data: groupRow, error: groupErr } = await this.client.from("groups").select("id, name").eq("id", input.groupId).eq("user_id", input.userId).maybeSingle();
+    if (groupErr) {
+      throw classifySupabaseError("Failed to verify study group ownership", groupErr);
+    }
+    if (!groupRow) {
+      throw new SchoolNotFoundError("Study group not found.");
+    }
+    const { data, error } = await this.client.from("school_course_note_groups").upsert(
+      {
+        user_id: input.userId,
+        course_id: input.courseId,
+        group_id: input.groupId
+      },
+      { onConflict: "user_id,course_id,group_id" }
+    ).select("id, user_id, course_id, group_id, created_at").single();
+    if (error || !data) {
+      throw classifySupabaseError("Failed to link study group to course", error);
+    }
+    return {
+      id: String(data.id),
+      userId: String(data.user_id),
+      courseId: course.id,
+      courseName: course.name,
+      courseCode: course.courseCode,
+      groupId: String(groupRow.id),
+      groupName: String(groupRow.name),
+      createdAt: String(data.created_at)
+    };
+  }
+  async unlinkCourseFromGroup(input) {
+    const { data, error } = await this.client.from("school_course_note_groups").delete().eq("user_id", input.userId).eq("course_id", input.courseId).eq("group_id", input.groupId).select("id");
+    if (error) {
+      throw classifySupabaseError("Failed to unlink study group from course", error);
+    }
+    return Array.isArray(data) && data.length > 0;
+  }
+  async purgeUserSchoolData(userId) {
+    const tablesInOrder = [
+      "school_course_note_groups",
+      "school_course_visits",
+      "school_assignment_estimates",
+      "school_external_links",
+      "school_announcements",
+      "school_files",
+      "school_pages",
+      "school_module_items",
+      "school_modules",
+      "school_assignments",
+      "school_courses",
+      "lms_sync_runs",
+      "lms_connections"
+    ];
+    for (const table of tablesInOrder) {
+      const { error } = await this.client.from(table).delete().eq("user_id", userId);
+      if (error) {
+        throw classifySupabaseError(`Failed to purge ${table} during cleanup`, error);
+      }
+    }
+  }
+};
+
 // src/server/db/index.ts
 var cachedRepo = null;
 var cachedWorkspaceRepo = null;
 var cachedNotesRepo = null;
 var cachedQuizzesRepo = null;
+var cachedSchoolRepo = null;
 function getAuthRepository() {
   if (!cachedRepo) {
     const config = getServerConfig();
@@ -5244,12 +7580,26 @@ function getQuizzesRepository() {
   }
   return cachedQuizzesRepo;
 }
+function getSchoolRepository() {
+  if (!cachedSchoolRepo) {
+    const config = getServerConfig();
+    if (config.backendMode === "supabase") {
+      cachedSchoolRepo = new SupabaseSchoolRepository(
+        config.supabaseUrl,
+        config.supabaseServiceRoleKey
+      );
+    } else {
+      cachedSchoolRepo = new LocalDevSchoolRepository(void 0, () => getNotesRepository());
+    }
+  }
+  return cachedSchoolRepo;
+}
 
 // src/server/middleware/auth.ts
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 
 // src/server/auth/crypto.ts
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 var SCRYPT_N = 16384;
 var SCRYPT_R = 8;
 var SCRYPT_P = 1;
@@ -5257,7 +7607,7 @@ var KEY_LENGTH = 64;
 var RECOVERY_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 function scryptAsync(secret, salt) {
   return new Promise((resolve, reject) => {
-    crypto5.scrypt(
+    crypto6.scrypt(
       secret,
       salt,
       KEY_LENGTH,
@@ -5270,7 +7620,7 @@ function scryptAsync(secret, salt) {
   });
 }
 async function hashSecret(secret) {
-  const salt = crypto5.randomBytes(16);
+  const salt = crypto6.randomBytes(16);
   const derived = await scryptAsync(secret, salt);
   return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString("hex")}$${derived.toString("hex")}`;
 }
@@ -5290,7 +7640,7 @@ async function verifySecret(secret, storedHash) {
   const salt = Buffer.from(saltHex, "hex");
   const expected = Buffer.from(hashHex, "hex");
   const derived = await new Promise((resolve, reject) => {
-    crypto5.scrypt(secret, salt, expected.length, { N: n, r, p }, (err, key) => {
+    crypto6.scrypt(secret, salt, expected.length, { N: n, r, p }, (err, key) => {
       if (err) reject(err);
       else resolve(key);
     });
@@ -5298,7 +7648,7 @@ async function verifySecret(secret, storedHash) {
   if (derived.length !== expected.length) {
     return false;
   }
-  return crypto5.timingSafeEqual(derived, expected);
+  return crypto6.timingSafeEqual(derived, expected);
 }
 var DUMMY_PASSWORD_HASH = "scrypt$16384$8$1$000102030405060708090a0b0c0d0e0f$000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f";
 async function hashPassword(password) {
@@ -5312,7 +7662,7 @@ async function simulatePasswordVerify(password) {
 }
 function generateRecoveryKey() {
   const chars = [];
-  const randomBytes = crypto5.randomBytes(24);
+  const randomBytes = crypto6.randomBytes(24);
   for (let i = 0; i < 24; i++) {
     chars.push(RECOVERY_ALPHABET[randomBytes[i] % RECOVERY_ALPHABET.length]);
   }
@@ -5333,16 +7683,16 @@ async function verifyRecoveryKey(inputKey, storedHash) {
   return verifySecret(normalizeRecoveryKey(inputKey), storedHash);
 }
 function generateSessionToken() {
-  return crypto5.randomBytes(32).toString("base64url");
+  return crypto6.randomBytes(32).toString("base64url");
 }
 function hashSessionToken(token) {
-  return crypto5.createHash("sha256").update(token, "utf8").digest("hex");
+  return crypto6.createHash("sha256").update(token, "utf8").digest("hex");
 }
 
 // src/server/middleware/auth.ts
 var SESSION_COOKIE_NAME = "fn_session";
 var ADMIN_SESSION_COOKIE_NAME = "fn_admin_session";
-var EPHEMERAL_ADMIN_HMAC_SECRET = crypto6.randomBytes(32).toString("hex");
+var EPHEMERAL_ADMIN_HMAC_SECRET = crypto7.randomBytes(32).toString("hex");
 function parseCookies(cookieHeader) {
   if (!cookieHeader) return {};
   const result = {};
@@ -5434,17 +7784,17 @@ function getAdminHmacSecret(config) {
   const envSecret = process.env.ADMIN_SESSION_SECRET?.trim();
   if (envSecret) return envSecret;
   if (config.adminPassword) {
-    return crypto6.createHash("sha256").update(`folionote-admin:${config.adminUsername}:${config.adminPassword}`).digest("hex");
+    return crypto7.createHash("sha256").update(`folionote-admin:${config.adminUsername}:${config.adminPassword}`).digest("hex");
   }
   return EPHEMERAL_ADMIN_HMAC_SECRET;
 }
 function createStatelessAdminToken(username, expiresAtIso, config) {
   const expMs = Date.parse(expiresAtIso);
-  const nonce = crypto6.randomBytes(12).toString("hex");
+  const nonce = crypto7.randomBytes(12).toString("hex");
   const payload = Buffer.from(JSON.stringify({ u: username, exp: expMs, n: nonce }), "utf8").toString(
     "base64url"
   );
-  const sig = crypto6.createHmac("sha256", getAdminHmacSecret(config)).update(payload).digest("base64url");
+  const sig = crypto7.createHmac("sha256", getAdminHmacSecret(config)).update(payload).digest("base64url");
   return `stateless.${payload}.${sig}`;
 }
 function verifyStatelessAdminToken(rawToken, config) {
@@ -5454,10 +7804,10 @@ function verifyStatelessAdminToken(rawToken, config) {
   const parts = rawToken.split(".");
   if (parts.length !== 3) return null;
   const [, payload, sig] = parts;
-  const expectedSig = crypto6.createHmac("sha256", getAdminHmacSecret(config)).update(payload).digest("base64url");
+  const expectedSig = crypto7.createHmac("sha256", getAdminHmacSecret(config)).update(payload).digest("base64url");
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto6.timingSafeEqual(sigBuf, expectedBuf)) {
+  if (sigBuf.length !== expectedBuf.length || !crypto7.timingSafeEqual(sigBuf, expectedBuf)) {
     return null;
   }
   try {
@@ -5587,11 +7937,11 @@ function createRequireAdmin(repo, config) {
 import { Router } from "express";
 
 // src/server/auth/adminAuth.ts
-import crypto7 from "node:crypto";
+import crypto8 from "node:crypto";
 function constantTimeEqualsSecret(input, expected) {
-  const inputDigest = crypto7.createHash("sha256").update(input).digest();
-  const expectedDigest = crypto7.createHash("sha256").update(expected).digest();
-  return crypto7.timingSafeEqual(inputDigest, expectedDigest);
+  const inputDigest = crypto8.createHash("sha256").update(input).digest();
+  const expectedDigest = crypto8.createHash("sha256").update(expected).digest();
+  return crypto8.timingSafeEqual(inputDigest, expectedDigest);
 }
 async function getAdminSetupStatus(repo, config) {
   if (config.adminPassword) {
@@ -6030,6 +8380,7 @@ async function executeAccountDeletion({
   workspaceRepo,
   notesRepo,
   quizzesRepo,
+  schoolRepo,
   maxAttempts = 3,
   retryDelayMs = 150
 }) {
@@ -6040,6 +8391,9 @@ async function executeAccountDeletion({
   let purged = false;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
+      if (schoolRepo) {
+        await schoolRepo.purgeUserSchoolData(userId);
+      }
       await quizzesRepo.purgeUserQuizzesData(userId);
       await notesRepo.purgeUserNotesData(userId);
       await workspaceRepo.purgeUserWorkspaceData(userId);
@@ -6388,6 +8742,7 @@ function createAuthRouter(repo, config, deps = {}) {
         const workspaceRepo = deps.workspaceRepo ?? getWorkspaceRepository();
         const notesRepo = deps.notesRepo ?? getNotesRepository();
         const quizzesRepo = deps.quizzesRepo ?? getQuizzesRepository();
+        const schoolRepo = deps.schoolRepo ?? getSchoolRepository();
         try {
           await executeAccountDeletion({
             userId: user.id,
@@ -6395,6 +8750,7 @@ function createAuthRouter(repo, config, deps = {}) {
             workspaceRepo,
             notesRepo,
             quizzesRepo,
+            schoolRepo,
             maxAttempts: deps.deletionMaxAttempts,
             retryDelayMs: deps.deletionRetryDelayMs
           });
@@ -9412,6 +11768,7 @@ function createApp(options = {}) {
   const workspaceRepo = options.workspaceRepo ?? getWorkspaceRepository();
   const notesRepo = options.notesRepo ?? getNotesRepository();
   const quizzesRepo = options.quizzesRepo ?? getQuizzesRepository();
+  const schoolRepo = options.schoolRepo ?? getSchoolRepository();
   const app = express2();
   app.set("trust proxy", 1);
   app.disable("x-powered-by");
@@ -9445,6 +11802,7 @@ function createApp(options = {}) {
       workspaceRepo,
       notesRepo,
       quizzesRepo,
+      schoolRepo,
       ...options.authDeps
     })
   );
