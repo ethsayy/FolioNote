@@ -84,6 +84,25 @@ export function parseEncryptionKey(rawKey: string): Buffer {
   return decoded;
 }
 
+export function isEncryptionKeyConfigured(keyInput: EncryptionKeyInput | undefined | null): boolean {
+  if (!keyInput) return false;
+  try {
+    if (typeof keyInput === 'string') {
+      parseEncryptionKey(keyInput);
+      return true;
+    }
+    if (typeof keyInput === 'object') {
+      const entries = Object.values(keyInput);
+      if (entries.length === 0) return false;
+      parseEncryptionKey(entries[0]);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function resolveKeyForVersion(keyInput: EncryptionKeyInput, keyVersion: string): Buffer {
   if (typeof keyVersion !== 'string' || !/^[a-zA-Z0-9_-]{1,32}$/.test(keyVersion.trim())) {
     throw new TokenEncryptionError('invalid_payload', 'Encryption key version is invalid.');

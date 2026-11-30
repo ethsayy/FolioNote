@@ -741,6 +741,7 @@ export type DisconnectSchoolRequest = z.infer<typeof disconnectSchoolSchema>;
 
 export interface SchoolConnectionCapabilities {
   manualTokenEnabled: boolean;
+  encryptionConfigured: boolean;
   oauthConfigured: boolean;
   allowedHosts: string[];
 }

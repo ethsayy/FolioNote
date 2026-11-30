@@ -15,6 +15,7 @@ import {
   type TopicImageRequest,
 } from './imageResolver';
 import { buildSourceChunks, type SourceInputForChunking } from './sourceChunker';
+import { sanitizePromptDelimiterText } from './promptSafety';
 
 export interface GenerateNoteInput {
   title: string;
@@ -328,22 +329,43 @@ function formatProfilePromptBlock(profile: FormattingProfileJson): string {
     '<formatting_profile>',
     JSON.stringify(
       {
-        name: profile.name,
-        headingHierarchy: profile.headingHierarchy,
-        organization: profile.organization,
-        definitions: profile.definitions,
-        lists: profile.lists,
+        name: sanitizePromptDelimiterText(profile.name, 80),
+        headingHierarchy: profile.headingHierarchy.map((h) => sanitizePromptDelimiterText(h, 80)),
+        organization: sanitizePromptDelimiterText(profile.organization, 180),
+        definitions: sanitizePromptDelimiterText(profile.definitions, 220),
+        lists: profile.lists.map((l) => sanitizePromptDelimiterText(l, 60)),
         examples: profile.examples,
-        tables: profile.tables,
+        tables: sanitizePromptDelimiterText(profile.tables, 220),
         summarySection: profile.summarySection,
-        tone: profile.tone,
-        formattingRules: profile.formattingRules,
+        tone: sanitizePromptDelimiterText(profile.tone, 180),
+        formattingRules: profile.formattingRules.map((r) => sanitizePromptDelimiterText(r, 200)),
       },
       null,
       2
     ),
     '</formatting_profile>',
   ].join('\n');
+}
+
+export function buildNotePromptForChunk(params: {
+  title: string;
+  formattingProfile: FormattingProfileJson;
+  chunk: { chunkIndex: number; totalChunks: number; content: string };
+}): string {
+  const safeTitle = sanitizePromptDelimiterText(params.title, 180) || 'Study Notes';
+  const profileBlock = formatProfilePromptBlock(params.formattingProfile);
+  const chunkContext =
+    params.chunk.totalChunks > 1
+      ? `This is part ${params.chunk.chunkIndex} of ${params.chunk.totalChunks} of the source material. Focus thoroughly on the topics in this part without inventing content from missing parts.`
+      : 'Organize the complete source material below into thorough, readable study notes.';
+  const safeChunkContent = sanitizePromptDelimiterText(params.chunk.content);
+
+  return [
+    `Requested note title: ${safeTitle}`,
+    profileBlock,
+    chunkContext,
+    `<source_material part="${params.chunk.chunkIndex}" total_parts="${params.chunk.totalChunks}">\n${safeChunkContent}\n</source_material>`,
+  ].join('\n\n');
 }
 
 export async function generateStudyNoteWithGemini(
@@ -360,23 +382,16 @@ export async function generateStudyNoteWithGemini(
     includeImages,
   });
   const responseSchema = buildStudyNoteResponseSchema(includeImages);
-  const profileBlock = formatProfilePromptBlock(input.formattingProfile);
 
   const chunkNotes: StudyNote[] = [];
   const mergedImageHints = new Map<string, { imageQuery: string; imageCaption?: string }>();
 
   for (const chunk of chunks) {
-    const chunkContext =
-      chunk.totalChunks > 1
-        ? `This is part ${chunk.chunkIndex} of ${chunk.totalChunks} of the source material. Focus thoroughly on the topics in this part without inventing content from missing parts.`
-        : 'Organize the complete source material below into thorough, readable study notes.';
-
-    const userPrompt = [
-      `Requested note title: ${input.title}`,
-      profileBlock,
-      chunkContext,
-      `<source_material part="${chunk.chunkIndex}" total_parts="${chunk.totalChunks}">\n${chunk.content}\n</source_material>`,
-    ].join('\n\n');
+    const userPrompt = buildNotePromptForChunk({
+      title: input.title,
+      formattingProfile: input.formattingProfile,
+      chunk,
+    });
 
     let parsedChunk: StudyNote | null = null;
     let lastError: unknown = null;

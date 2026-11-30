@@ -42,6 +42,7 @@ import {
   TokenEncryptionError,
   decryptSecret,
   encryptSecret,
+  isEncryptionKeyConfigured,
   parseEncryptionKey,
 } from '../lms/security/tokenEncryption';
 import { SyncAlreadyRunningError, syncSchoolConnection } from '../lms/syncService';
@@ -101,6 +102,7 @@ function sanitizePublicConnection(
 function buildCapabilities(config: ServerConfig): SchoolConnectionCapabilities {
   return {
     manualTokenEnabled: config.canvasManualTokenEnabled,
+    encryptionConfigured: isEncryptionKeyConfigured(config.canvasTokenEncryptionKey),
     oauthConfigured: config.canvasOauthConfigured,
     allowedHosts: config.canvasAllowedHosts,
   };

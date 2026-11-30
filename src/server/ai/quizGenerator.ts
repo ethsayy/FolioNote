@@ -8,6 +8,7 @@ import {
   type QuizQuestionType,
 } from '../../shared/schemas';
 import { getGeminiClient, GeminiUpstreamError, normalizeGeminiError } from './geminiClient';
+import { sanitizePromptAttr, sanitizePromptDelimiterText } from './promptSafety';
 
 export interface QuizSourceNoteInput {
   id: string;
@@ -382,29 +383,25 @@ function mapShortNoteIdsToUuids(
   };
 }
 
-async function generateQuizBatchWithGemini(params: {
+export function buildQuizUserPrompt(params: {
   notes: QuizSourceNoteInput[];
   questionCount: number;
   questionTypes: QuizQuestionType[];
   batchIndex: number;
   totalBatches: number;
-  deadlineAtMs: number;
-}): Promise<QuizQuestion[]> {
-  const { ai, model } = getGeminiClient();
+}): { userPrompt: string; shortIdMap: Map<string, string> } {
   const isMultiNote = params.notes.length > 1;
   const shortIdMap = new Map<string, string>();
-  const systemInstruction = buildQuizSystemInstruction({
-    questionTypes: params.questionTypes,
-    noteCount: params.notes.length,
-  });
 
   const notesBlock = params.notes
     .map((n, index) => {
       const refId = isMultiNote ? String(index + 1) : '1';
       shortIdMap.set(refId, n.id);
+      const safeTitle = sanitizePromptAttr(n.title, 180) || 'Untitled note';
+      const safeBody = sanitizePromptDelimiterText(n.text);
       return isMultiNote
-        ? `<note id="${refId}" title="${n.title.replace(/"/g, "'")}">\n${n.text}\n</note>`
-        : `<note title="${n.title.replace(/"/g, "'")}">\n${n.text}\n</note>`;
+        ? `<note id="${refId}" title="${safeTitle}">\n${safeBody}\n</note>`
+        : `<note title="${safeTitle}">\n${safeBody}\n</note>`;
     })
     .join('\n\n');
 
@@ -417,6 +414,25 @@ async function generateQuizBatchWithGemini(params: {
     `Generate EXACTLY ${params.questionCount} questions using ONLY: ${params.questionTypes.join(', ')}.${batchDirective}`,
     `<study_notes>\n${notesBlock}\n</study_notes>`,
   ].join('\n\n');
+
+  return { userPrompt, shortIdMap };
+}
+
+async function generateQuizBatchWithGemini(params: {
+  notes: QuizSourceNoteInput[];
+  questionCount: number;
+  questionTypes: QuizQuestionType[];
+  batchIndex: number;
+  totalBatches: number;
+  deadlineAtMs: number;
+}): Promise<QuizQuestion[]> {
+  const { ai, model } = getGeminiClient();
+  const systemInstruction = buildQuizSystemInstruction({
+    questionTypes: params.questionTypes,
+    noteCount: params.notes.length,
+  });
+
+  const { userPrompt, shortIdMap } = buildQuizUserPrompt(params);
 
   const thinkingConfig = getFastThinkingConfig(model);
   let lastError: unknown = null;

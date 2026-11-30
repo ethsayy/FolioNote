@@ -18,6 +18,7 @@ import {
   TokenEncryptionError,
   decryptSecret,
   encryptSecret,
+  isEncryptionKeyConfigured,
   parseEncryptionKey,
   redactSensitiveText,
 } from './security/tokenEncryption.ts';
@@ -76,6 +77,11 @@ test('AES-256-GCM encryption round-trips, enforces key length, detects tampering
     () => decryptSecret(encrypted, keyV2),
     (err: unknown) => err instanceof TokenEncryptionError && err.code === 'decrypt_failed'
   );
+
+  assert.equal(isEncryptionKeyConfigured(keyV1), true);
+  assert.equal(isEncryptionKeyConfigured(keyV2), true);
+  assert.equal(isEncryptionKeyConfigured(''), false);
+  assert.equal(isEncryptionKeyConfigured('short-invalid-key'), false);
 });
 
 test('redactSensitiveText removes Bearer headers, Canvas-style tokens, and known secrets', () => {
@@ -214,11 +220,13 @@ test('HTML sanitizer strips XSS payloads, unsafe schemes, inline styles, and ext
        <a href="/courses/101/modules">Canvas Modules</a>.
     </p>
     <img src="x" onerror="alert(4)" />
+    <xmp><img src=x onerror=alert(5)></xmp>
   `;
 
   const clean = sanitizeLmsHtml(dirty, { baseOrigin: origin });
   assert.ok(clean);
   assert.equal(clean.includes('<script'), false);
+  assert.equal(clean.includes('<xmp'), false);
   assert.equal(clean.includes('<iframe'), false);
   assert.equal(clean.includes('<svg'), false);
   assert.equal(clean.includes('<img'), false);

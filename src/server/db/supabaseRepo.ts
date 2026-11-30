@@ -388,7 +388,37 @@ export class SupabaseAuthRepository implements AuthRepository {
   async finalizeUserDeletion(userId: string): Promise<void> {
     return this.runAuthQuery('Failed to finalize account deletion', async () => {
       // Defense-in-depth: confirm zero owned child rows remain before releasing the username
+      const optionalMigrationTables = new Set<string>([
+        'quiz_usage',
+        'school_course_note_groups',
+        'school_course_visits',
+        'school_assignment_estimates',
+        'school_external_links',
+        'school_announcements',
+        'school_files',
+        'school_pages',
+        'school_module_items',
+        'school_modules',
+        'school_assignments',
+        'school_courses',
+        'lms_sync_runs',
+        'lms_connections',
+      ]);
+
       const tablesToVerify = [
+        'school_course_note_groups',
+        'school_course_visits',
+        'school_assignment_estimates',
+        'school_external_links',
+        'school_announcements',
+        'school_files',
+        'school_pages',
+        'school_module_items',
+        'school_modules',
+        'school_assignments',
+        'school_courses',
+        'lms_sync_runs',
+        'lms_connections',
         'quiz_attempts',
         'quiz_usage',
         'quizzes',
@@ -409,7 +439,10 @@ export class SupabaseAuthRepository implements AuthRepository {
           .eq('user_id', userId);
 
         if (error) {
-          if (table === 'quiz_usage' && (error.code === '42P01' || error.code === 'PGRST205')) {
+          if (
+            optionalMigrationTables.has(table) &&
+            (error.code === '42P01' || error.code === 'PGRST205')
+          ) {
             continue;
           }
           throw classifySupabaseError(`Failed to verify cleanup for ${table}`, error);

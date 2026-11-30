@@ -2,6 +2,7 @@ import { ThinkingLevel, Type } from '@google/genai';
 import { z } from 'zod';
 import type { EstimateConfidence, SchoolAssignmentWithDetails } from '../db/schoolRepo';
 import { getGeminiClient, GeminiUpstreamError, normalizeGeminiError } from './geminiClient';
+import { sanitizePromptDelimiterText } from './promptSafety';
 
 export const ASSIGNMENT_ESTIMATION_VERSION = 'v1';
 export const MAX_ASSIGNMENT_PROMPT_CHARS = 3_500;
@@ -60,19 +61,21 @@ export type EstimateAssignmentFn = (input: {
 
 export function stripHtmlForAiPrompt(rawHtml: string | null | undefined): string {
   if (!rawHtml || typeof rawHtml !== 'string') return '';
-  return rawHtml
+  const stripped = rawHtml
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
+    .replace(/&lt;|&#0*60;|&#x0*3c;/gi, '<')
+    .replace(/&gt;|&#0*62;|&#x0*3e;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/gi, "'")
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+
+  return sanitizePromptDelimiterText(stripped).replace(/\s+/g, ' ').trim();
 }
 
 export function buildAssignmentEstimatePromptInput(
@@ -92,15 +95,21 @@ export function buildAssignmentEstimatePromptInput(
     stripHtmlForAiPrompt(assignment.descriptionExcerpt);
 
   const truncated = rawDescription.length > MAX_ASSIGNMENT_PROMPT_CHARS;
-  const descriptionText = rawDescription.slice(0, MAX_ASSIGNMENT_PROMPT_CHARS);
+  const descriptionText = sanitizePromptDelimiterText(
+    rawDescription,
+    MAX_ASSIGNMENT_PROMPT_CHARS
+  );
 
   return {
-    courseName: assignment.courseName.replace(/\s+/g, ' ').trim().slice(0, 180) || 'Course',
+    courseName:
+      sanitizePromptDelimiterText(assignment.courseName.replace(/\s+/g, ' '), 180) || 'Course',
     courseCode: assignment.courseCode
-      ? assignment.courseCode.replace(/\s+/g, ' ').trim().slice(0, 60)
+      ? sanitizePromptDelimiterText(assignment.courseCode.replace(/\s+/g, ' '), 60) || null
       : null,
-    title: assignment.title.replace(/\s+/g, ' ').trim().slice(0, 240) || 'Untitled assignment',
-    assignmentType: assignment.assignmentType || 'other',
+    title:
+      sanitizePromptDelimiterText(assignment.title.replace(/\s+/g, ' '), 240) ||
+      'Untitled assignment',
+    assignmentType: sanitizePromptDelimiterText(assignment.assignmentType || 'other', 60) || 'other',
     pointsPossible:
       typeof assignment.pointsPossible === 'number' && Number.isFinite(assignment.pointsPossible)
         ? assignment.pointsPossible
@@ -172,13 +181,19 @@ const SYSTEM_INSTRUCTION = [
   '- reason: one concise sentence explaining the estimate in plain language (<= 220 characters).',
 ].join(' ');
 
-export const estimateAssignmentWithGemini: EstimateAssignmentFn = async ({
-  assignment,
-  timeoutMs = 15_000,
-}) => {
-  const { ai, model } = getGeminiClient();
+export function buildAssignmentEstimateUserPrompt(
+  assignment: Pick<
+    SchoolAssignmentWithDetails,
+    | 'title'
+    | 'courseName'
+    | 'courseCode'
+    | 'assignmentType'
+    | 'pointsPossible'
+    | 'descriptionHtmlSanitized'
+    | 'descriptionExcerpt'
+  >
+): { userPrompt: string; safeInput: AssignmentEstimatePromptInput } {
   const safeInput = buildAssignmentEstimatePromptInput(assignment);
-
   const userPrompt = [
     'Estimate student difficulty and completion time for this coursework assignment:',
     '<untrusted_assignment_data>',
@@ -193,6 +208,16 @@ export const estimateAssignmentWithGemini: EstimateAssignmentFn = async ({
     }`,
     '</untrusted_assignment_data>',
   ].join('\n');
+
+  return { userPrompt, safeInput };
+}
+
+export const estimateAssignmentWithGemini: EstimateAssignmentFn = async ({
+  assignment,
+  timeoutMs = 15_000,
+}) => {
+  const { ai, model } = getGeminiClient();
+  const { userPrompt, safeInput } = buildAssignmentEstimateUserPrompt(assignment);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

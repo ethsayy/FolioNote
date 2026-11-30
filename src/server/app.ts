@@ -15,6 +15,7 @@ import type { AuthRepository } from './db/types';
 import type { WorkspaceRepository } from './db/workspaceRepo';
 import { getServerConfig, type ServerConfig } from './env';
 import { verifyCsrfOrigin } from './middleware/auth';
+import { redactSensitiveText } from './lms/security/tokenEncryption';
 import { createAdminRouter } from './routes/admin';
 import { createAuthRouter, type AuthRouterDeps } from './routes/auth';
 import { createFormattingRouter } from './routes/formatting';
@@ -127,9 +128,15 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
 
-    const message = err instanceof Error ? err.message : 'Unexpected server error';
+    const rawMessage = err instanceof Error ? err.message : 'Unexpected server error';
     if (config.nodeEnv !== 'test') {
-      console.error('[server error]', message);
+      const safeLogMessage = redactSensitiveText(rawMessage, [
+        config.canvasTokenEncryptionKey,
+        config.geminiApiKey,
+        config.supabaseServiceRoleKey,
+        config.canvasOauthClientSecret,
+      ]);
+      console.error('[server error]', safeLogMessage);
     }
     res.status(500).json({ error: 'An internal server error occurred. Please try again.' });
   });

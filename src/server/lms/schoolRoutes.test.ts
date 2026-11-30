@@ -194,6 +194,16 @@ test('Manual Canvas token connection is rejected when CANVAS_MANUAL_TOKEN_ENABLE
   });
   try {
     const { cookie } = await signupUser(envMissingKey.baseUrl, 'student_nokey');
+    const connStatus = await fetch(`${envMissingKey.baseUrl}/api/school/connection`, {
+      headers: { cookie },
+    });
+    assert.equal(connStatus.status, 200);
+    const connStatusJson = (await connStatus.json()) as {
+      capabilities: { manualTokenEnabled: boolean; encryptionConfigured: boolean };
+    };
+    assert.equal(connStatusJson.capabilities.manualTokenEnabled, true);
+    assert.equal(connStatusJson.capabilities.encryptionConfigured, false);
+
     const connectRes = await fetch(`${envMissingKey.baseUrl}/api/school/canvas/connect`, {
       method: 'POST',
       headers: {

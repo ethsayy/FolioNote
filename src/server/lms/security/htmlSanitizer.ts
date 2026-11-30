@@ -3,6 +3,23 @@ import { sanitizeExternalHttpUrl } from './canvasUrlValidator.ts';
 
 const MAX_RAW_HTML_LENGTH = 400_000;
 
+const NON_TEXT_TAGS = [
+  'style',
+  'script',
+  'textarea',
+  'option',
+  'noscript',
+  'iframe',
+  'object',
+  'embed',
+  'svg',
+  'math',
+  'xmp',
+  'noembed',
+  'noframes',
+  'plaintext',
+];
+
 const ALLOWED_LMS_TAGS = [
   'h1',
   'h2',
@@ -94,7 +111,7 @@ export function sanitizeLmsHtml(
     allowedSchemesAppliedToAttributes: ['href'],
     allowProtocolRelative: false,
     disallowedTagsMode: 'discard',
-    nonTextTags: ['style', 'script', 'textarea', 'option', 'noscript', 'iframe', 'object', 'embed', 'svg', 'math'],
+    nonTextTags: NON_TEXT_TAGS,
     transformTags: {
       a: (_tagName, attribs) => {
         const safeHref = sanitizeLinkHref(attribs.href, options.baseOrigin);
@@ -149,7 +166,7 @@ export function extractPlainTextExcerpt(
     allowedTags: [],
     allowedAttributes: {},
     disallowedTagsMode: 'discard',
-    nonTextTags: ['style', 'script', 'textarea', 'option', 'noscript', 'iframe', 'object', 'embed', 'svg', 'math'],
+    nonTextTags: NON_TEXT_TAGS,
   });
 
   const plain = decodeCommonEntities(stripped)

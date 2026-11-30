@@ -224,6 +224,20 @@ export function CanvasConnectionCard({
       );
     }
 
+    if (!capabilities.encryptionConfigured) {
+      return (
+        <div className="mt-4 rounded-lg border border-amber-500/35 bg-amber-500/10 p-4 text-sm text-[var(--text-primary)]">
+          <p className="font-medium">Canvas credential encryption key is not configured yet</p>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
+            FolioNote requires a 32-byte{' '}
+            <code className="font-mono">CANVAS_TOKEN_ENCRYPTION_KEY</code> in your server
+            environment before any Canvas personal access token can be encrypted and saved. Add a
+            valid key in Settings &rarr; Secrets and restart the server.
+          </p>
+        </div>
+      );
+    }
+
     return (
       <form onSubmit={(e) => void handleManualConnect(e)} className="mt-4 space-y-4">
         <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs leading-relaxed text-[var(--text-primary)]">
