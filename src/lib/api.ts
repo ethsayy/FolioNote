@@ -1,16 +1,19 @@
 export class ApiError extends Error {
   readonly status: number;
   readonly fieldErrors?: Record<string, string[] | undefined>;
+  readonly data?: unknown;
 
   constructor(
     message: string,
     status: number,
-    fieldErrors?: Record<string, string[] | undefined>
+    fieldErrors?: Record<string, string[] | undefined>,
+    data?: unknown
   ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.fieldErrors = fieldErrors;
+    this.data = data;
   }
 }
 
@@ -31,16 +34,46 @@ export async function apiRequest<T>(
   });
 
   const contentType = response.headers.get('content-type') ?? '';
-  const payload = contentType.includes('application/json')
-    ? await response.json()
-    : null;
+  const rawText = await response.text();
+
+  let payload: Record<string, unknown> | null = null;
+  if (rawText && contentType.includes('application/json')) {
+    try {
+      payload = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      payload = null;
+    }
+  }
 
   if (!response.ok) {
+    if (
+      response.status === 401 &&
+      typeof window !== 'undefined' &&
+      !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/register') &&
+      !path.startsWith('/api/auth/recover') &&
+      !path.startsWith('/api/auth/session')
+    ) {
+      window.dispatchEvent(new CustomEvent('folionote:unauthorized'));
+    }
+
     const message =
       payload && typeof payload.error === 'string'
         ? payload.error
-        : `Request failed (${response.status})`;
-    throw new ApiError(message, response.status, payload?.fieldErrors);
+        : `Request failed (${response.status}). Please try again.`;
+    throw new ApiError(
+      message,
+      response.status,
+      payload?.fieldErrors as Record<string, string[] | undefined> | undefined,
+      payload
+    );
+  }
+
+  if (payload === null) {
+    throw new ApiError(
+      `Unexpected server response (${response.status}). Please refresh and try again.`,
+      response.status
+    );
   }
 
   return payload as T;

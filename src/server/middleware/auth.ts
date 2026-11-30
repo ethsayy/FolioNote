@@ -38,19 +38,64 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return result;
 }
 
-function isHttpsRequest(req: Request): boolean {
+function isLocalHostname(hostHeader: string): boolean {
+  const hostOnly = hostHeader.split(':')[0].trim().toLowerCase();
+  return hostOnly === 'localhost' || hostOnly === '127.0.0.1' || hostOnly === '::1';
+}
+
+export function isHttpsRequest(req: Request, appUrl = ''): boolean {
   const forwardedProto = req.headers['x-forwarded-proto'];
   if (typeof forwardedProto === 'string') {
-    return forwardedProto.split(',')[0].trim().toLowerCase() === 'https';
+    const firstProto = forwardedProto.split(',')[0].trim().toLowerCase();
+    if (firstProto === 'https') return true;
   }
-  return req.secure || req.protocol === 'https';
+
+  const forwarded = req.headers.forwarded;
+  if (typeof forwarded === 'string' && /proto=https\b/i.test(forwarded)) {
+    return true;
+  }
+
+  if (String(req.headers['x-forwarded-ssl'] ?? '').toLowerCase() === 'on') {
+    return true;
+  }
+
+  if (req.secure || req.protocol === 'https') {
+    return true;
+  }
+
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.toLowerCase().startsWith('https://')) {
+    return true;
+  }
+
+  const referer = req.headers.referer;
+  if (typeof referer === 'string' && referer.toLowerCase().startsWith('https://')) {
+    return true;
+  }
+
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const effectiveHost =
+    (typeof forwardedHost === 'string' ? forwardedHost.split(',')[0].trim() : '') ||
+    req.headers.host ||
+    '';
+
+  if (
+    appUrl.toLowerCase().startsWith('https://') &&
+    effectiveHost &&
+    !isLocalHostname(effectiveHost)
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 export function setSessionCookie(
   res: Response,
   req: Request,
   rawToken: string,
-  expiresAtIso: string
+  expiresAtIso: string,
+  appUrl = ''
 ): void {
   const maxAgeSec = Math.max(
     0,
@@ -63,7 +108,7 @@ export function setSessionCookie(
     `Max-Age=${maxAgeSec}`,
   ];
 
-  if (isHttpsRequest(req)) {
+  if (isHttpsRequest(req, appUrl)) {
     parts.push('Secure', 'SameSite=None', 'Partitioned');
   } else {
     parts.push('SameSite=Lax');
@@ -72,7 +117,7 @@ export function setSessionCookie(
   res.append('Set-Cookie', parts.join('; '));
 }
 
-export function clearSessionCookie(res: Response, req: Request): void {
+export function clearSessionCookie(res: Response, req: Request, appUrl = ''): void {
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
@@ -80,7 +125,7 @@ export function clearSessionCookie(res: Response, req: Request): void {
     'Max-Age=0',
   ];
 
-  if (isHttpsRequest(req)) {
+  if (isHttpsRequest(req, appUrl)) {
     parts.push('Secure', 'SameSite=None', 'Partitioned');
   } else {
     parts.push('SameSite=Lax');
@@ -148,7 +193,7 @@ export function verifyCsrfOrigin(appUrl: string) {
   };
 }
 
-export function createRequireAuth(repo: AuthRepository) {
+export function createRequireAuth(repo: AuthRepository, appUrl = '') {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const cookies = parseCookies(req.headers.cookie);
@@ -161,7 +206,7 @@ export function createRequireAuth(repo: AuthRepository) {
       const tokenHash = hashSessionToken(rawToken);
       const found = await repo.findActiveSessionWithUser(tokenHash);
       if (!found) {
-        clearSessionCookie(res, req);
+        clearSessionCookie(res, req, appUrl);
         res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
         return;
       }

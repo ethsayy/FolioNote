@@ -74,6 +74,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void refreshSession();
   }, [refreshSession]);
 
+  useEffect(() => {
+    const onUnauthorized = () => {
+      void refreshSession();
+    };
+    window.addEventListener('folionote:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('folionote:unauthorized', onUnauthorized);
+  }, [refreshSession]);
+
+  const verifyCookiePersisted = useCallback(async (): Promise<boolean> => {
+    try {
+      const check = await apiRequest<{ authenticated: boolean }>('/api/auth/session');
+      return Boolean(check.authenticated);
+    } catch {
+      return false;
+    }
+  }, []);
+
   const register = useCallback(
     async (input: { username: string; password: string; confirmPassword: string }) => {
       const data = await apiRequest<{
@@ -88,16 +105,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }),
       });
 
-      setUser(data.user);
-      setProfile(data.profile);
-      applyAccountTheme(data.profile.theme);
+      const persisted = await verifyCookiePersisted();
+      if (persisted) {
+        setUser(data.user);
+        setProfile(data.profile);
+        applyAccountTheme(data.profile.theme);
+      } else {
+        setUser(null);
+        setProfile(null);
+      }
+
       setRecoveryNotice({
         key: data.recoveryKey,
         username: data.user.username,
         reason: 'registration',
       });
     },
-    [theme, applyAccountTheme]
+    [theme, applyAccountTheme, verifyCookiePersisted]
   );
 
   const login = useCallback(
@@ -110,11 +134,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       );
 
+      const persisted = await verifyCookiePersisted();
+      if (!persisted) {
+        setUser(null);
+        setProfile(null);
+        throw new Error(
+          'Your browser blocked the session cookie inside this embedded frame. Allow partitioned/third-party cookies for this site or open the app URL in its own browser tab.'
+        );
+      }
+
       setUser(data.user);
       setProfile(data.profile);
       applyAccountTheme(data.profile.theme);
     },
-    [applyAccountTheme]
+    [applyAccountTheme, verifyCookiePersisted]
   );
 
   const logout = useCallback(async () => {

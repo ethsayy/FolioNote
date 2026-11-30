@@ -1,0 +1,901 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import JSZip from 'jszip';
+import {
+  collectAllSourceRefs,
+  extractPlainTextFromTiptap,
+  studyNoteToTiptapDoc,
+} from '../../shared/noteFormat';
+import type { StudyNote, TiptapDoc } from '../../shared/schemas';
+import { sanitizeTiptapDoc } from '../../shared/tiptapSanitizer';
+import { createApp } from '../app';
+import { GeminiUpstreamError } from '../ai/geminiClient';
+import { normalizeRawStudyNoteResponse } from '../ai/noteGenerator';
+import { buildSourceChunks } from '../ai/sourceChunker';
+import { LocalDevAuthRepository } from '../db/localDevRepo';
+import { LocalDevNotesRepository } from '../db/notesRepo';
+import { LocalDevWorkspaceRepository } from '../db/workspaceRepo';
+import { loadServerConfig } from '../env';
+import { generateDocxBufferFromNote, sanitizeDocxFilename } from '../export/docxGenerator';
+
+const SAMPLE_STUDY_NOTE: StudyNote = {
+  version: 1,
+  title: 'Cellular Respiration Overview',
+  subject: 'General Biology',
+  sections: [
+    {
+      heading: 'Glycolysis',
+      level: 1,
+      blocks: [
+        {
+          type: 'definition',
+          term: 'Glycolysis',
+          explanation: 'Anaerobic breakdown of glucose into two pyruvate molecules in the cytosol.',
+        },
+        {
+          type: 'bulletList',
+          items: ['Net gain of 2 ATP', 'Produces 2 NADH'],
+        },
+        {
+          type: 'table',
+          headers: ['Stage', 'Location', 'Net ATP'],
+          rows: [
+            ['Glycolysis', 'Cytosol', '2'],
+            ['Krebs Cycle', 'Mitochondrial matrix', '2'],
+          ],
+        },
+      ],
+      sourceRefs: [{ fileName: 'bio-slides.pptx', slide: 3 }],
+    },
+    {
+      heading: 'Oxidative Phosphorylation',
+      level: 2,
+      blocks: [
+        {
+          type: 'numberedList',
+          items: ['Electron transport chain creates proton gradient', 'ATP synthase drives ATP synthesis'],
+        },
+        {
+          type: 'callout',
+          label: 'Exam Tip',
+          text: 'Oxygen acts as the final electron acceptor.',
+        },
+      ],
+      sourceRefs: [{ fileName: 'bio-slides.pptx', slide: 7 }],
+    },
+  ],
+  summary: 'Cellular respiration converts chemical energy from glucose into usable ATP.',
+  reviewPoints: ['Remember where each pathway occurs.', 'Oxygen is required for the ETC.'],
+};
+
+test('buildSourceChunks splits large multi-segment material while preserving source identifiers', () => {
+  const longPara = 'Photosynthesis converts light energy into chemical bonds. '.repeat(450); // ~26k chars
+  const chunks = buildSourceChunks(
+    [
+      {
+        fileName: 'lecture.pptx',
+        text: longPara,
+        segments: [
+          { label: 'Slide 1', slideNumber: 1, text: longPara },
+          { label: 'Slide 2', slideNumber: 2, text: longPara },
+        ],
+      },
+    ],
+    { maxCharsPerChunk: 30_000, maxTotalChars: 120_000 }
+  );
+
+  assert.equal(chunks.length, 2);
+  assert.match(chunks[0].content, /\[Source: lecture\.pptx \| Slide 1\]/);
+  assert.match(chunks[1].content, /\[Source: lecture\.pptx \| Slide 2\]/);
+
+  assert.throws(
+    () =>
+      buildSourceChunks(
+        [{ fileName: 'huge.txt', text: 'A'.repeat(20_000) }],
+        { maxCharsPerChunk: 5_000, maxTotalChars: 10_000 }
+      ),
+    /exceeds the/i
+  );
+});
+
+test('studyNoteToTiptapDoc and collectAllSourceRefs build valid ProseMirror JSON and deduplicated refs', () => {
+  const doc = studyNoteToTiptapDoc(SAMPLE_STUDY_NOTE);
+  assert.equal(doc.type, 'doc');
+  assert.ok(doc.content.some((n) => n.type === 'heading' && n.attrs?.level === 1));
+  assert.ok(doc.content.some((n) => n.type === 'table'));
+  assert.ok(doc.content.some((n) => n.type === 'blockquote'));
+
+  const plain = extractPlainTextFromTiptap(doc);
+  assert.match(plain, /Cellular Respiration Overview/);
+  assert.match(plain, /Glycolysis:/);
+  assert.match(plain, /Mitochondrial matrix/);
+
+  const refs = collectAllSourceRefs(SAMPLE_STUDY_NOTE);
+  assert.equal(refs.length, 2);
+  assert.equal(refs[0].slide, 3);
+  assert.equal(refs[1].sectionHeading, 'Oxidative Phosphorylation');
+});
+
+test('normalizeRawStudyNoteResponse validates and normalizes mixed blocks', () => {
+  const normalized = normalizeRawStudyNoteResponse(
+    {
+      title: 'Normalized Notes',
+      sections: [
+        {
+          heading: 'Topic A',
+          level: 2,
+          blocks: [
+            { type: 'paragraph', text: 'Core idea.' },
+            { type: 'definition', term: 'Osmosis', explanation: 'Diffusion of water.' },
+            { type: 'unknown_type', text: 'Fallback paragraph.' },
+          ],
+          sourceRefs: [{ fileName: 'handout.pdf', page: 4 }],
+        },
+      ],
+    },
+    'Fallback Title',
+    new Set(['handout.pdf'])
+  );
+
+  assert.equal(normalized.sections[0].blocks.length, 3);
+  assert.equal(normalized.sections[0].blocks[2].type, 'paragraph');
+  assert.equal(normalized.sections[0].sourceRefs?.[0].page, 4);
+});
+
+test('generateDocxBufferFromNote creates a valid DOCX archive with document XML', async () => {
+  const editorJson = studyNoteToTiptapDoc(SAMPLE_STUDY_NOTE);
+  const buffer = await generateDocxBufferFromNote({
+    title: SAMPLE_STUDY_NOTE.title,
+    editorJson,
+    studyNote: SAMPLE_STUDY_NOTE,
+    groupName: 'Biology',
+    formattingProfileName: 'Default Study Notes',
+    sourceRefs: collectAllSourceRefs(SAMPLE_STUDY_NOTE),
+    translatedToEnglish: true,
+  });
+
+  assert.ok(buffer.length > 500);
+  assert.equal(buffer[0], 0x50);
+  assert.equal(buffer[1], 0x4b);
+
+  const zip = await JSZip.loadAsync(buffer);
+  const docXml = await zip.file('word/document.xml')?.async('string');
+  assert.ok(docXml);
+  assert.match(docXml, /Cellular Respiration Overview/);
+  assert.match(docXml, /Glycolysis/);
+  assert.match(docXml, /bio-slides\.pptx/);
+  assert.equal(sanitizeDocxFilename('Bio: Cell/Notes?'), 'Bio-Cell-Notes.docx');
+});
+
+test('Phase 4 end-to-end: generation, DOCX export, idempotent replay, 6/day atomic quota, race, and two-user isolation', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-phase4-'));
+  let generateCallCount = 0;
+  let failNextGeneration = false;
+
+  const authRepo = new LocalDevAuthRepository(path.join(tmpDir, 'auth.json'));
+  const workspaceRepo = new LocalDevWorkspaceRepository(path.join(tmpDir, 'workspace'));
+  const notesRepo = new LocalDevNotesRepository(path.join(tmpDir, 'notes'));
+  const config = loadServerConfig({
+    NODE_ENV: 'test',
+    DAILY_NOTE_QUOTA: '6',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+  });
+
+  const app = createApp({
+    repo: authRepo,
+    workspaceRepo,
+    notesRepo,
+    config,
+    notesDeps: {
+      generateStudyNote: async (input) => {
+        generateCallCount += 1;
+        if (failNextGeneration) {
+          failNextGeneration = false;
+          throw new GeminiUpstreamError('Simulated upstream failure.', 502);
+        }
+        return {
+          ...SAMPLE_STUDY_NOTE,
+          title: input.title,
+          summary: input.translateToEnglish
+            ? 'Translated summary preserving term: good (galing).'
+            : SAMPLE_STUDY_NOTE.summary,
+        };
+      },
+    },
+  });
+
+  const server = app.listen(0);
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  async function registerAndGetCookie(username: string): Promise<string> {
+    const res = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username,
+        password: 'StudyPassword1!',
+        confirmPassword: 'StudyPassword1!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(res.status, 201);
+    const cookie = res.headers.get('set-cookie')?.split(';')[0] ?? '';
+    assert.ok(cookie);
+    return cookie;
+  }
+
+  async function uploadTextFile(cookie: string, fileName: string, content: string): Promise<string> {
+    const intentRes = await fetch(`${baseUrl}/api/uploads/intent`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        purpose: 'source_material',
+        fileName,
+        mimeType: 'text/plain',
+        sizeBytes: Buffer.byteLength(content),
+      }),
+    });
+    assert.equal(intentRes.status, 201);
+    const intentData = (await intentRes.json()) as {
+      upload: { id: string };
+      uploadTarget: { uploadUrl: string };
+    };
+
+    const putRes = await fetch(`${baseUrl}${intentData.uploadTarget.uploadUrl}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'text/plain',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookie,
+      },
+      body: content,
+    });
+    assert.equal(putRes.status, 200);
+    return intentData.upload.id;
+  }
+
+  try {
+    const cookieA = await registerAndGetCookie('student_alpha');
+    const cookieB = await registerAndGetCookie('student_beta');
+    const uploadA = await uploadTextFile(
+      cookieA,
+      'biology-ch1.txt',
+      'Glycolysis splits glucose into pyruvate in the cytosol.'
+    );
+
+    // 1. Failed generation releases quota slot
+    failNextGeneration = true;
+    const failRes = await fetch(`${baseUrl}/api/notes/generate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({
+        title: 'Failed Attempt',
+        formattingProfileId: 'default-study-notes',
+        translateToEnglish: false,
+        idempotencyKey: 'key_fail_attempt_1',
+        sources: [{ uploadId: uploadA, fileName: 'biology-ch1.txt', text: 'Glycolysis text' }],
+      }),
+    });
+    assert.equal(failRes.status, 502);
+
+    const dashAfterFail = await (
+      await fetch(`${baseUrl}/api/dashboard`, { headers: { Cookie: cookieA } })
+    ).json() as { quota: { usedToday: number } };
+    assert.equal(dashAfterFail.quota.usedToday, 0);
+
+    // 2. First successful generation with new group + bilingual translation
+    const gen1Res = await fetch(`${baseUrl}/api/notes/generate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({
+        title: 'Bio Lecture 1',
+        formattingProfileId: 'default-study-notes',
+        newGroupName: 'Biology',
+        translateToEnglish: true,
+        idempotencyKey: 'key_success_001',
+        sources: [{ uploadId: uploadA, fileName: 'biology-ch1.txt', text: 'Glycolysis text' }],
+      }),
+    });
+    assert.equal(gen1Res.status, 201);
+    const gen1Data = (await gen1Res.json()) as {
+      note: { id: string; groupName: string; docxExportStatus: string; translatedToEnglish: boolean };
+      quota: { usedToday: number; remaining: number };
+      replayed: boolean;
+    };
+    assert.equal(gen1Data.replayed, false);
+    assert.equal(gen1Data.note.groupName, 'Biology');
+    assert.equal(gen1Data.note.docxExportStatus, 'ready');
+    assert.equal(gen1Data.note.translatedToEnglish, true);
+    assert.equal(gen1Data.quota.usedToday, 1);
+    assert.equal(gen1Data.quota.remaining, 5);
+
+    const callsBeforeReplay = generateCallCount;
+
+    // 3. Idempotent retry must replay existing note without consuming quota or calling Gemini
+    const replayRes = await fetch(`${baseUrl}/api/notes/generate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({
+        title: 'Bio Lecture 1',
+        formattingProfileId: 'default-study-notes',
+        newGroupName: 'Biology',
+        translateToEnglish: true,
+        idempotencyKey: 'key_success_001',
+        sources: [{ uploadId: uploadA, fileName: 'biology-ch1.txt', text: 'Glycolysis text' }],
+      }),
+    });
+    assert.equal(replayRes.status, 200);
+    const replayData = (await replayRes.json()) as { note: { id: string }; replayed: boolean; quota: { usedToday: number } };
+    assert.equal(replayData.replayed, true);
+    assert.equal(replayData.note.id, gen1Data.note.id);
+    assert.equal(replayData.quota.usedToday, 1);
+    assert.equal(generateCallCount, callsBeforeReplay);
+
+    // 4. Download DOCX works for owner
+    const docxRes = await fetch(`${baseUrl}/api/notes/${gen1Data.note.id}/docx`, {
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(docxRes.status, 200);
+    assert.match(docxRes.headers.get('content-disposition') ?? '', /Bio-Lecture-1\.docx/);
+    const docxBuf = Buffer.from(await docxRes.arrayBuffer());
+    assert.equal(docxBuf[0], 0x50);
+    assert.equal(docxBuf[1], 0x4b);
+
+    // 5. Two-user isolation: User B blocked from reading, downloading, exporting, or reusing User A's upload
+    assert.equal(
+      (await fetch(`${baseUrl}/api/notes/${gen1Data.note.id}`, { headers: { Cookie: cookieB } })).status,
+      404
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/notes/${gen1Data.note.id}/docx`, { headers: { Cookie: cookieB } })).status,
+      404
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/notes/${gen1Data.note.id}/export-docx`, {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'FolioNote', Cookie: cookieB },
+        })
+      ).status,
+      404
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/notes/generate`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FolioNote',
+            Cookie: cookieB,
+          },
+          body: JSON.stringify({
+            title: 'Stolen Upload',
+            formattingProfileId: 'default-study-notes',
+            translateToEnglish: false,
+            idempotencyKey: 'key_user_b_steal',
+            sources: [{ uploadId: uploadA, fileName: 'biology-ch1.txt', text: 'stolen' }],
+          }),
+        })
+      ).status,
+      403
+    );
+
+    // 6. Generate 4 more notes (bringing total to 5 / 6), then race 2 concurrent requests for the 6th slot
+    for (let i = 2; i <= 5; i += 1) {
+      const r = await fetch(`${baseUrl}/api/notes/generate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FolioNote',
+          Cookie: cookieA,
+        },
+        body: JSON.stringify({
+          title: `Bio Lecture ${i}`,
+          formattingProfileId: 'default-study-notes',
+          translateToEnglish: false,
+          idempotencyKey: `key_success_00${i}`,
+          sources: [{ uploadId: uploadA, fileName: 'biology-ch1.txt', text: `Content ${i}` }],
+        }),
+      });
+      assert.equal(r.status, 201);
+    }
+
+    const [race1, race2] = await Promise.all([
+      fetch(`${baseUrl}/api/notes/generate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FolioNote',
+          Cookie: cookieA,
+        },
+        body: JSON.stringify({
+          title: 'Bio Lecture 6A',
+          formattingProfileId: 'default-study-notes',
+          translateToEnglish: false,
+          idempotencyKey: 'key_race_6a',
+          sources: [{ uploadId: uploadA, fileName: 'biology-ch1.txt', text: 'Content 6A' }],
+        }),
+      }),
+      fetch(`${baseUrl}/api/notes/generate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FolioNote',
+          Cookie: cookieA,
+        },
+        body: JSON.stringify({
+          title: 'Bio Lecture 6B',
+          formattingProfileId: 'default-study-notes',
+          translateToEnglish: false,
+          idempotencyKey: 'key_race_6b',
+          sources: [{ uploadId: uploadA, fileName: 'biology-ch1.txt', text: 'Content 6B' }],
+        }),
+      }),
+    ]);
+
+    const raceStatuses = [race1.status, race2.status].sort((a, b) => a - b);
+    assert.deepEqual(raceStatuses, [201, 429]);
+
+    const finalDash = (await (
+      await fetch(`${baseUrl}/api/dashboard`, { headers: { Cookie: cookieA } })
+    ).json()) as {
+      quota: { usedToday: number; remaining: number };
+      totalNotes: number;
+      recentNotes: unknown[];
+      topGroups: Array<{ name: string; noteCount: number }>;
+    };
+
+    assert.equal(finalDash.quota.usedToday, 6);
+    assert.equal(finalDash.quota.remaining, 0);
+    assert.equal(finalDash.totalNotes, 6);
+    assert.equal(finalDash.recentNotes.length, 3);
+    assert.equal(finalDash.topGroups[0].name, 'Biology');
+    assert.equal(finalDash.topGroups[0].noteCount, 1);
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sanitizeTiptapDoc strips disallowed nodes, marks, and attributes while preserving valid study structures', () => {
+  const dirty = {
+    type: 'doc',
+    content: [
+      {
+        type: 'heading',
+        attrs: { level: 5, textAlign: 'center', onclick: 'alert(1)' },
+        content: [
+          {
+            type: 'text',
+            text: 'Aligned Heading',
+            marks: [{ type: 'bold' }, { type: 'link', attrs: { href: 'javascript:alert(1)' } }],
+          },
+        ],
+      },
+      { type: 'script', content: [{ type: 'text', text: 'malicious()' }] },
+      { type: 'image', attrs: { src: 'https://evil.example/x.png' } },
+      {
+        type: 'paragraph',
+        attrs: { textAlign: 'justify', style: 'color:red' },
+        content: [
+          { type: 'text', text: 'Kept paragraph', marks: [{ type: 'underline' }, { type: 'italic' }] },
+        ],
+      },
+      { type: 'horizontalRule' },
+    ],
+  };
+
+  const clean = sanitizeTiptapDoc(dirty);
+  assert.equal(clean.content.length, 3);
+  assert.equal(clean.content[0].type, 'heading');
+  assert.deepEqual(clean.content[0].attrs, { level: 2, textAlign: 'center' });
+  assert.deepEqual(clean.content[0].content?.[0].marks, [{ type: 'bold' }]);
+  assert.equal(clean.content[1].type, 'paragraph');
+  assert.deepEqual(clean.content[1].attrs, { textAlign: 'justify' });
+  assert.equal(clean.content[2].type, 'horizontalRule');
+});
+
+test('generateDocxBufferFromNote renders aligned paragraphs, horizontal rules, and edited tables', async () => {
+  const editedDoc: TiptapDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'heading',
+        attrs: { level: 1, textAlign: 'center' },
+        content: [{ type: 'text', text: 'Edited Study Sheet' }],
+      },
+      {
+        type: 'paragraph',
+        attrs: { textAlign: 'right' },
+        content: [{ type: 'text', text: 'Right-aligned summary note', marks: [{ type: 'underline' }] }],
+      },
+      { type: 'horizontalRule' },
+      {
+        type: 'table',
+        content: [
+          {
+            type: 'tableRow',
+            content: [
+              { type: 'tableHeader', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Concept' }] }] },
+              { type: 'tableHeader', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Meaning' }] }] },
+            ],
+          },
+          {
+            type: 'tableRow',
+            content: [
+              { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'ATP' }] }] },
+              { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Cellular energy currency' }] }] },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const buf = await generateDocxBufferFromNote({
+    title: 'Edited Study Sheet',
+    editorJson: editedDoc,
+    formattingProfileName: 'Default Study Notes',
+  });
+  const zip = await JSZip.loadAsync(buf);
+  const docXml = await zip.file('word/document.xml')?.async('string');
+  assert.ok(docXml);
+  assert.match(docXml, /Edited Study Sheet/);
+  assert.match(docXml, /Right-aligned summary note/);
+  assert.match(docXml, /Cellular energy currency/);
+  assert.match(docXml, /w:jc w:val="center"/);
+  assert.match(docXml, /w:jc w:val="right"/);
+});
+
+test('Phase 5 end-to-end: editor save + DOCX sync, 409 conflict, group rename/delete, bulk move/delete, and user isolation', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-phase5-'));
+  const authRepo = new LocalDevAuthRepository(path.join(tmpDir, 'auth.json'));
+  const workspaceRepo = new LocalDevWorkspaceRepository(path.join(tmpDir, 'workspace'));
+  const notesRepo = new LocalDevNotesRepository(path.join(tmpDir, 'notes'));
+  const config = loadServerConfig({
+    NODE_ENV: 'test',
+    DAILY_NOTE_QUOTA: '6',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+  });
+
+  const app = createApp({
+    repo: authRepo,
+    workspaceRepo,
+    notesRepo,
+    config,
+    notesDeps: {
+      generateStudyNote: async (input) => ({
+        ...SAMPLE_STUDY_NOTE,
+        title: input.title,
+      }),
+    },
+  });
+
+  const server = app.listen(0);
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  async function registerAndGetCookie(username: string): Promise<string> {
+    const res = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username,
+        password: 'StudyPassword1!',
+        confirmPassword: 'StudyPassword1!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(res.status, 201);
+    return res.headers.get('set-cookie')?.split(';')[0] ?? '';
+  }
+
+  async function uploadTextFile(cookie: string, fileName: string, content: string): Promise<string> {
+    const intentRes = await fetch(`${baseUrl}/api/uploads/intent`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        purpose: 'source_material',
+        fileName,
+        mimeType: 'text/plain',
+        sizeBytes: Buffer.byteLength(content),
+      }),
+    });
+    assert.equal(intentRes.status, 201);
+    const intentData = (await intentRes.json()) as {
+      upload: { id: string };
+      uploadTarget: { uploadUrl: string };
+    };
+    const putRes = await fetch(`${baseUrl}${intentData.uploadTarget.uploadUrl}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'text/plain',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookie,
+      },
+      body: content,
+    });
+    assert.equal(putRes.status, 200);
+    return intentData.upload.id;
+  }
+
+  try {
+    const cookieA = await registerAndGetCookie('editor_alpha');
+    const cookieB = await registerAndGetCookie('editor_beta');
+    const uploadA = await uploadTextFile(cookieA, 'chem.txt', 'Covalent bonds share electron pairs.');
+
+    // Create two notes for User A (one in Science, one Ungrouped)
+    const note1Res = await fetch(`${baseUrl}/api/notes/generate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({
+        title: 'Chemistry Notes 1',
+        formattingProfileId: 'default-study-notes',
+        newGroupName: 'Science',
+        translateToEnglish: false,
+        idempotencyKey: 'p5_note_1',
+        sources: [{ uploadId: uploadA, fileName: 'chem.txt', text: 'Covalent bonds share electron pairs.' }],
+      }),
+    });
+    assert.equal(note1Res.status, 201);
+    const note1 = ((await note1Res.json()) as { note: { id: string; groupId: string; revision: number; docxStoragePath: string } }).note;
+    assert.equal(note1.revision, 1);
+    const rev1StorageFile = path.join(tmpDir, 'notes', 'storage', 'note-exports', note1.docxStoragePath);
+    assert.ok(fs.existsSync(rev1StorageFile));
+
+    const note2Res = await fetch(`${baseUrl}/api/notes/generate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({
+        title: 'Chemistry Notes 2',
+        formattingProfileId: 'default-study-notes',
+        translateToEnglish: false,
+        idempotencyKey: 'p5_note_2',
+        sources: [{ uploadId: uploadA, fileName: 'chem.txt', text: 'Ionic bonds transfer electrons.' }],
+      }),
+    });
+    assert.equal(note2Res.status, 201);
+    const note2 = ((await note2Res.json()) as { note: { id: string } }).note;
+
+    // 1. Edit note1 cleanly (revision 1 -> 2), verify DOCX regenerates and stale rev-1 file is deleted
+    const updatedDoc: TiptapDoc = {
+      type: 'doc',
+      content: [
+        { type: 'heading', attrs: { level: 1 }, content: [{ type: 'text', text: 'Updated Chem Heading' }] },
+        {
+          type: 'paragraph',
+          attrs: { textAlign: 'center' },
+          content: [{ type: 'text', text: 'Edited body phrase in rev 2', marks: [{ type: 'bold' }] }],
+        },
+      ],
+    };
+
+    const patchRes = await fetch(`${baseUrl}/api/notes/${note1.id}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({
+        title: 'Chemistry Notes 1 Revised',
+        editorJson: updatedDoc,
+        expectedRevision: 1,
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchedNote = ((await patchRes.json()) as {
+      note: { id: string; title: string; revision: number; docxStoragePath: string; docxExportStatus: string };
+    }).note;
+    assert.equal(patchedNote.revision, 2);
+    assert.equal(patchedNote.title, 'Chemistry Notes 1 Revised');
+    assert.equal(patchedNote.docxExportStatus, 'ready');
+    assert.match(patchedNote.docxStoragePath, /rev-2\.docx$/);
+    assert.equal(fs.existsSync(rev1StorageFile), false);
+
+    // Downloaded DOCX must contain the newly saved edited content
+    const docxRes = await fetch(`${baseUrl}/api/notes/${note1.id}/docx?rev=2`, {
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(docxRes.status, 200);
+    const zip = await JSZip.loadAsync(Buffer.from(await docxRes.arrayBuffer()));
+    const docXml = await zip.file('word/document.xml')?.async('string');
+    assert.ok(docXml);
+    assert.match(docXml, /Edited body phrase in rev 2/);
+
+    // 2. Stale expectedRevision returns 409 Conflict with currentNote without overwriting rev 2
+    const conflictRes = await fetch(`${baseUrl}/api/notes/${note1.id}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({
+        title: 'Stale Overwrite Attempt',
+        expectedRevision: 1,
+      }),
+    });
+    assert.equal(conflictRes.status, 409);
+    const conflictData = (await conflictRes.json()) as { currentNote: { revision: number; title: string } };
+    assert.equal(conflictData.currentNote.revision, 2);
+    assert.equal(conflictData.currentNote.title, 'Chemistry Notes 1 Revised');
+
+    // 3. Group rename, duplicate name 409, and delete keeping notes intact as Ungrouped
+    const groupBRes = await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({ name: 'Physics' }),
+    });
+    assert.equal(groupBRes.status, 201);
+    const groupBId = ((await groupBRes.json()) as { group: { id: string } }).group.id;
+
+    // Duplicate conflict on rename
+    const dupRenameRes = await fetch(`${baseUrl}/api/groups/${note1.groupId}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({ name: 'physics' }),
+    });
+    assert.equal(dupRenameRes.status, 409);
+
+    // Valid rename
+    const renameRes = await fetch(`${baseUrl}/api/groups/${note1.groupId}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({ name: 'Organic Chemistry' }),
+    });
+    assert.equal(renameRes.status, 200);
+    assert.equal(((await renameRes.json()) as { group: { name: string } }).group.name, 'Organic Chemistry');
+
+    // Bulk move both notes into Physics
+    const bulkMoveRes = await fetch(`${baseUrl}/api/notes/bulk-move`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({ noteIds: [note1.id, note2.id], groupId: groupBId }),
+    });
+    assert.equal(bulkMoveRes.status, 200);
+    assert.equal(((await bulkMoveRes.json()) as { updatedCount: number }).updatedCount, 2);
+
+    // Delete Physics group -> notes must remain intact and become Ungrouped (groupId === null)
+    const deleteGroupRes = await fetch(`${baseUrl}/api/groups/${groupBId}`, {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'FolioNote', Cookie: cookieA },
+    });
+    assert.equal(deleteGroupRes.status, 200);
+
+    const note1AfterGroupDel = (await (
+      await fetch(`${baseUrl}/api/notes/${note1.id}`, { headers: { Cookie: cookieA } })
+    ).json()) as { note: { groupId: string | null; groupName: string | null } };
+    assert.equal(note1AfterGroupDel.note.groupId, null);
+    assert.equal(note1AfterGroupDel.note.groupName, null);
+
+    // 4. Two-user isolation: User B cannot patch, delete, rename group, or bulk-delete User A's notes
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/notes/${note1.id}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FolioNote',
+            Cookie: cookieB,
+          },
+          body: JSON.stringify({ title: 'Hacked', expectedRevision: 2 }),
+        })
+      ).status,
+      404
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/notes/${note1.id}`, {
+          method: 'DELETE',
+          headers: { 'X-Requested-With': 'FolioNote', Cookie: cookieB },
+        })
+      ).status,
+      404
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/groups/${note1.groupId}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FolioNote',
+            Cookie: cookieB,
+          },
+          body: JSON.stringify({ name: 'Hijacked' }),
+        })
+      ).status,
+      404
+    );
+    const bulkDelByB = await fetch(`${baseUrl}/api/notes/bulk-delete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieB,
+      },
+      body: JSON.stringify({ noteIds: [note1.id, note2.id] }),
+    });
+    assert.equal(bulkDelByB.status, 200);
+    assert.equal(((await bulkDelByB.json()) as { deletedCount: number }).deletedCount, 0);
+
+    // 5. User A deletes note2 via single DELETE and note1 via bulk-delete
+    const singleDelRes = await fetch(`${baseUrl}/api/notes/${note2.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'FolioNote', Cookie: cookieA },
+    });
+    assert.equal(singleDelRes.status, 200);
+
+    const bulkDelRes = await fetch(`${baseUrl}/api/notes/bulk-delete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: JSON.stringify({ noteIds: [note1.id] }),
+    });
+    assert.equal(bulkDelRes.status, 200);
+    assert.equal(((await bulkDelRes.json()) as { deletedCount: number }).deletedCount, 1);
+
+    const rev2StorageFile = path.join(tmpDir, 'notes', 'storage', 'note-exports', patchedNote.docxStoragePath);
+    assert.equal(fs.existsSync(rev2StorageFile), false);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/notes/${note1.id}`, { headers: { Cookie: cookieA } })).status,
+      404
+    );
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

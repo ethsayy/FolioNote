@@ -58,6 +58,7 @@ export interface ProcessedUploadFile {
   extractedText: string;
   ocrText: string;
   combinedText: string;
+  segments: ServerParseResponse['parsed']['segments'];
   ocrConfidence?: number;
   lowConfidence?: boolean;
   warnings: string[];
@@ -183,6 +184,7 @@ export async function uploadAndParseFile(input: {
     extractedText: parseResult.parsed.text,
     ocrText,
     combinedText,
+    segments: parseResult.parsed.segments,
     ocrConfidence,
     lowConfidence,
     warnings,

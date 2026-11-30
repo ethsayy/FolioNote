@@ -23,7 +23,7 @@ export function getGeminiClient(): { ai: GoogleGenAI; model: string } {
   const config = getServerConfig();
   if (!config.geminiApiKey || config.geminiApiKey === 'MY_GEMINI_API_KEY') {
     throw new GeminiConfigurationError(
-      'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to enable AI formatting analysis.'
+      'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to enable AI generation.'
     );
   }
 
@@ -46,14 +46,14 @@ export function normalizeGeminiError(error: unknown): Error {
 
   if (error instanceof ZodError) {
     return new GeminiUpstreamError(
-      'Gemini returned an unexpected formatting profile shape. Please retry analysis.',
+      'Gemini returned an unexpected structured output shape. Please retry.',
       502
     );
   }
 
   if (error instanceof SyntaxError) {
     return new GeminiUpstreamError(
-      'Gemini returned invalid JSON for the formatting profile. Please retry analysis.',
+      'Gemini returned invalid JSON output. Please retry.',
       502
     );
   }
@@ -80,11 +80,18 @@ export function normalizeGeminiError(error: unknown): Error {
       502
     );
   }
+  if (statusHint === '503' || /UNAVAILABLE|overloaded|high demand/i.test(rawMessage)) {
+    console.error('[gemini upstream]', statusHint || '503', rawMessage.slice(0, 180));
+    return new GeminiUpstreamError(
+      'Gemini service is temporarily unavailable (HTTP 503). Please try again shortly.',
+      503
+    );
+  }
 
   console.error('[gemini upstream]', statusHint || 'error', rawMessage.slice(0, 180));
   return new GeminiUpstreamError(
     statusHint
-      ? `Gemini request failed (HTTP ${statusHint}). Please verify GEMINI_API_KEY and retry.`
+      ? `Gemini request failed (HTTP ${statusHint}). Please try again shortly.`
       : 'Gemini service request failed. Please try again shortly.',
     502
   );

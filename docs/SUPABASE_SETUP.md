@@ -3,8 +3,10 @@
 ## 1. Supabase PostgreSQL & Storage Setup
 
 1. Create a Supabase project (Free tier works for development and small pilots; monitor storage/egress and note that inactive Free projects pause after 7 days of inactivity and can be restored from the Supabase dashboard).
-2. Open **SQL Editor** in your Supabase project and run the versioned migration:
+2. Open **SQL Editor** in your Supabase project and run the versioned migrations in order:
    - `supabase/migrations/0001_initial_schema.sql`
+   - `supabase/migrations/0002_builtin_reference_status.sql`
+   - `supabase/migrations/0003_phase4_quota_and_notes.sql`
 3. Verify under **Storage** that the three private buckets exist (`public = false`):
    - `source-uploads`
    - `note-exports`
@@ -19,7 +21,7 @@
 Configure these in Google AI Studio Secrets (for development) and Vercel Project Environment Variables (for deployment):
 
 - `GEMINI_API_KEY` — Server-side only Gemini API key
-- `GEMINI_MODEL` — Text model ID (default: `gemini-2.5-flash`)
+- `GEMINI_MODEL` — Text model ID (default: `gemini-3.1-flash-lite`, free-tier Flash-Lite for high daily API call limits)
 - `SUPABASE_URL` — Supabase project URL
 - `SUPABASE_ANON_KEY` — Supabase anon key
 - `SUPABASE_SERVICE_ROLE_KEY` — Server-side service role key (never expose to browser)

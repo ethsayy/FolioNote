@@ -7,8 +7,11 @@ import { ThemeProvider } from './context/ThemeContext';
 import { AuthPage } from './pages/AuthPage';
 import { FormattingPage } from './pages/FormattingPage';
 import { HomePage } from './pages/HomePage';
+import { NoteDetailPage } from './pages/NoteDetailPage';
 import { NotesPage } from './pages/NotesPage';
 import { PrivacyPage } from './pages/PrivacyPage';
+import { QuizRunnerPage } from './pages/QuizRunnerPage';
+import { QuizzesPage } from './pages/QuizzesPage';
 import { SettingsPage } from './pages/SettingsPage';
 
 function LoadingScreen() {
@@ -119,6 +122,30 @@ function AppRoutes() {
           element={
             <ProtectedRoute>
               <NotesPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/notes/:noteId"
+          element={
+            <ProtectedRoute>
+              <NoteDetailPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/quizzes"
+          element={
+            <ProtectedRoute>
+              <QuizzesPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/quizzes/:quizId"
+          element={
+            <ProtectedRoute>
+              <QuizRunnerPage />
             </ProtectedRoute>
           }
         />

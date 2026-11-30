@@ -6,11 +6,12 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
   APP_URL: z.string().optional().default(''),
   GEMINI_API_KEY: z.string().optional().default(''),
-  GEMINI_MODEL: z.string().min(1).default('gemini-4-hydrogen'),
+  GEMINI_MODEL: z.string().min(1).default('gemini-3.1-flash-lite'),
   SUPABASE_URL: z.string().optional().default(''),
   SUPABASE_ANON_KEY: z.string().optional().default(''),
   SUPABASE_SERVICE_ROLE_KEY: z.string().optional().default(''),
   DAILY_NOTE_QUOTA: z.coerce.number().int().min(1).max(100).default(6),
+  DAILY_QUIZ_QUOTA: z.coerce.number().int().min(1).max(200).default(20),
   SESSION_TTL_DAYS: z.coerce.number().int().min(1).max(60).default(14),
   ALLOW_LOCAL_DEV_STORE: z.string().optional().default('false'),
 });
@@ -25,19 +26,61 @@ export interface ServerConfig {
   supabaseAnonKey: string;
   supabaseServiceRoleKey: string;
   dailyNoteQuota: number;
+  dailyQuizQuota: number;
   sessionTtlDays: number;
   backendMode: 'supabase' | 'local-dev';
 }
 
 let cachedConfig: ServerConfig | null = null;
 
-function isValidHttpUrl(value: string): boolean {
-  if (!value) return false;
+function stripWrappingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function normalizeSupabaseUrl(rawValue: string): string {
+  const cleaned = stripWrappingQuotes(rawValue);
+  if (!cleaned) return '';
+
   try {
-    const parsed = new URL(value);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return '';
+    }
+
+    // Handle accidental Supabase Dashboard URL:
+    // https://supabase.com/dashboard/project/<ref>/... -> https://<ref>.supabase.co
+    if (
+      parsed.hostname === 'supabase.com' ||
+      parsed.hostname === 'app.supabase.com'
+    ) {
+      const match = parsed.pathname.match(/^\/(?:dashboard\/)?project\/([a-z0-9-]+)(?:\/|$)/i);
+      if (match) {
+        return `https://${match[1].toLowerCase()}.supabase.co`;
+      }
+      return '';
+    }
+
+    // Standard Supabase project host (<ref>.supabase.co / .supabase.in) must never include
+    // subpaths like /rest/v1, /auth/v1, /storage/v1, etc. because @supabase/supabase-js appends them.
+    if (/\.supabase\.(co|in|net)$/i.test(parsed.hostname)) {
+      return parsed.origin;
+    }
+
+    // For custom/self-hosted Supabase proxies, strip accidental /rest/v1, /auth/v1, /storage/v1 suffixes
+    const strippedPath = parsed.pathname
+      .replace(/\/(rest|auth|storage|graphql|realtime)\/v1\/?$/i, '')
+      .replace(/\/+$/, '');
+    return `${parsed.origin}${strippedPath}`;
   } catch {
-    return false;
+    return '';
   }
 }
 
@@ -49,8 +92,15 @@ export function loadServerConfig(envInput: NodeJS.ProcessEnv = process.env): Ser
   }
 
   const raw = parsed.data;
+  const supabaseUrl = normalizeSupabaseUrl(raw.SUPABASE_URL);
+  const supabaseAnonKey = stripWrappingQuotes(raw.SUPABASE_ANON_KEY);
+  const supabaseServiceRoleKey = stripWrappingQuotes(raw.SUPABASE_SERVICE_ROLE_KEY);
+  const geminiApiKey = stripWrappingQuotes(raw.GEMINI_API_KEY);
+  const geminiModel = stripWrappingQuotes(raw.GEMINI_MODEL);
+  const appUrl = stripWrappingQuotes(raw.APP_URL);
+
   const supabaseConfigured =
-    isValidHttpUrl(raw.SUPABASE_URL.trim()) && raw.SUPABASE_SERVICE_ROLE_KEY.trim().length > 0;
+    supabaseUrl.length > 0 && supabaseServiceRoleKey.length > 0;
 
   if (!supabaseConfigured && raw.NODE_ENV === 'production' && raw.ALLOW_LOCAL_DEV_STORE !== 'true') {
     throw new Error(
@@ -61,13 +111,14 @@ export function loadServerConfig(envInput: NodeJS.ProcessEnv = process.env): Ser
   return {
     nodeEnv: raw.NODE_ENV,
     port: raw.PORT,
-    appUrl: raw.APP_URL.trim(),
-    geminiApiKey: raw.GEMINI_API_KEY.trim(),
-    geminiModel: raw.GEMINI_MODEL.trim(),
-    supabaseUrl: raw.SUPABASE_URL.trim(),
-    supabaseAnonKey: raw.SUPABASE_ANON_KEY.trim(),
-    supabaseServiceRoleKey: raw.SUPABASE_SERVICE_ROLE_KEY.trim(),
+    appUrl,
+    geminiApiKey,
+    geminiModel,
+    supabaseUrl,
+    supabaseAnonKey,
+    supabaseServiceRoleKey,
     dailyNoteQuota: raw.DAILY_NOTE_QUOTA,
+    dailyQuizQuota: raw.DAILY_QUIZ_QUOTA,
     sessionTtlDays: raw.SESSION_TTL_DAYS,
     backendMode: supabaseConfigured ? 'supabase' : 'local-dev',
   };

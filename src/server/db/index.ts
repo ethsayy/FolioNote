@@ -7,9 +7,21 @@ import {
   SupabaseWorkspaceRepository,
   type WorkspaceRepository,
 } from './workspaceRepo';
+import {
+  LocalDevNotesRepository,
+  SupabaseNotesRepository,
+  type NotesRepository,
+} from './notesRepo';
+import {
+  LocalDevQuizzesRepository,
+  SupabaseQuizzesRepository,
+  type QuizzesRepository,
+} from './quizzesRepo';
 
 let cachedRepo: AuthRepository | null = null;
 let cachedWorkspaceRepo: WorkspaceRepository | null = null;
+let cachedNotesRepo: NotesRepository | null = null;
+let cachedQuizzesRepo: QuizzesRepository | null = null;
 
 export function getAuthRepository(): AuthRepository {
   if (!cachedRepo) {
@@ -41,3 +53,32 @@ export function getWorkspaceRepository(): WorkspaceRepository {
   return cachedWorkspaceRepo;
 }
 
+export function getNotesRepository(): NotesRepository {
+  if (!cachedNotesRepo) {
+    const config = getServerConfig();
+    if (config.backendMode === 'supabase') {
+      cachedNotesRepo = new SupabaseNotesRepository(
+        config.supabaseUrl,
+        config.supabaseServiceRoleKey
+      );
+    } else {
+      cachedNotesRepo = new LocalDevNotesRepository();
+    }
+  }
+  return cachedNotesRepo;
+}
+
+export function getQuizzesRepository(): QuizzesRepository {
+  if (!cachedQuizzesRepo) {
+    const config = getServerConfig();
+    if (config.backendMode === 'supabase') {
+      cachedQuizzesRepo = new SupabaseQuizzesRepository(
+        config.supabaseUrl,
+        config.supabaseServiceRoleKey
+      );
+    } else {
+      cachedQuizzesRepo = new LocalDevQuizzesRepository();
+    }
+  }
+  return cachedQuizzesRepo;
+}

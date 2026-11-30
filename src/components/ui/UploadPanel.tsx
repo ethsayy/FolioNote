@@ -105,7 +105,7 @@ export function UploadPanel({
         }}
         onDragLeave={() => setDragging(false)}
         onDrop={handleDrop}
-        className={`rounded-xl border border-dashed p-6 text-center transition-transform duration-150 ease-out ${
+        className={`rounded-xl border border-dashed p-5 text-center transition-transform duration-150 ease-out ${
           dragging
             ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)]/50 scale-[0.995]'
             : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]'
@@ -124,14 +124,14 @@ export function UploadPanel({
           className="sr-only"
         />
 
-        <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-soft-text)]">
-          <Upload className="h-5 w-5" aria-hidden="true" />
+        <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-soft-text)]">
+          <Upload className="h-4.5 w-4.5" aria-hidden="true" />
         </div>
 
-        <p className="mt-3 text-sm font-medium text-[var(--text-primary)]">{emptySlotHint}</p>
+        <p className="mt-2.5 text-sm font-medium text-[var(--text-primary)]">{emptySlotHint}</p>
         <p className="mt-1 text-xs text-[var(--text-secondary)]">{helperText}</p>
 
-        <div className="mt-4">
+        <div className="mt-3">
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}

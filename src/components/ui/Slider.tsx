@@ -8,6 +8,7 @@ interface SliderProps {
   max: number;
   step?: number;
   unitLabel?: string;
+  disabled?: boolean;
   onChange: (value: number) => void;
 }
 
@@ -19,6 +20,7 @@ export function Slider({
   max,
   step = 1,
   unitLabel = '',
+  disabled = false,
   onChange,
 }: SliderProps) {
   const generatedId = useId();
@@ -26,7 +28,7 @@ export function Slider({
   const percent = max > min ? ((value - min) / (max - min)) * 100 : 0;
 
   return (
-    <div className="space-y-2.5">
+    <div className={`space-y-2.5 ${disabled ? 'opacity-60' : ''}`}>
       <div className="flex items-center justify-between gap-4">
         <label htmlFor={inputId} className="text-sm font-medium text-[var(--text-primary)]">
           {label}
@@ -54,8 +56,9 @@ export function Slider({
           max={max}
           step={step}
           value={value}
+          disabled={disabled}
           onChange={(e) => onChange(Number(e.target.value))}
-          className="absolute inset-0 h-full w-full cursor-pointer opacity-0 focus-visible:opacity-100"
+          className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed focus-visible:opacity-100"
         />
         <span
           aria-hidden="true"

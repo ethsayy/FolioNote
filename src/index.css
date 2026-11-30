@@ -64,3 +64,121 @@
     scroll-behavior: auto !important;
   }
 }
+
+.tiptap-editor .ProseMirror {
+  min-height: 24rem;
+  outline: none;
+  color: var(--text-primary);
+  font-size: 0.9375rem;
+  line-height: 1.7;
+}
+
+.tiptap-editor .ProseMirror > * + * {
+  margin-top: 0.75rem;
+}
+
+.tiptap-editor .ProseMirror h1 {
+  font-family: var(--font-display);
+  font-size: 1.5rem;
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin-top: 1.5rem;
+  color: var(--text-primary);
+}
+
+.tiptap-editor .ProseMirror h1:first-child {
+  margin-top: 0;
+}
+
+.tiptap-editor .ProseMirror h2 {
+  font-family: var(--font-display);
+  font-size: 1.1875rem;
+  line-height: 1.35;
+  font-weight: 600;
+  border-bottom: 1px solid var(--border-hairline);
+  padding-bottom: 0.35rem;
+  margin-top: 1.5rem;
+  color: var(--text-primary);
+}
+
+.tiptap-editor .ProseMirror h3 {
+  font-family: var(--font-display);
+  font-size: 1rem;
+  line-height: 1.4;
+  font-weight: 600;
+  margin-top: 1.125rem;
+  color: var(--text-primary);
+}
+
+.tiptap-editor .ProseMirror ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+}
+
+.tiptap-editor .ProseMirror ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+}
+
+.tiptap-editor .ProseMirror li > p {
+  margin: 0.2rem 0;
+}
+
+.tiptap-editor .ProseMirror blockquote {
+  border: 1px solid var(--border-hairline);
+  background-color: color-mix(in srgb, var(--bg-subtle) 65%, transparent);
+  border-radius: 0.75rem;
+  padding: 0.75rem 1rem;
+  font-size: 0.9rem;
+}
+
+.tiptap-editor .ProseMirror hr {
+  border: none;
+  border-top: 1px solid var(--border-hairline);
+  margin: 1.25rem 0;
+}
+
+.tiptap-editor .ProseMirror table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1rem 0;
+  table-layout: fixed;
+  font-size: 0.875rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: 0.5rem;
+  overflow: hidden;
+}
+
+.tiptap-editor .ProseMirror th,
+.tiptap-editor .ProseMirror td {
+  border: 1px solid var(--border-hairline);
+  padding: 0.55rem 0.75rem;
+  vertical-align: top;
+  position: relative;
+  min-width: 4rem;
+}
+
+.tiptap-editor .ProseMirror th {
+  background-color: var(--bg-subtle);
+  font-weight: 600;
+  text-align: left;
+}
+
+.tiptap-editor .ProseMirror .selectedCell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-color: color-mix(in srgb, var(--accent-primary) 12%, transparent);
+  pointer-events: none;
+}
+
+.tiptap-editor .ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: var(--text-secondary);
+  opacity: 0.55;
+  pointer-events: none;
+  height: 0;
+}
+

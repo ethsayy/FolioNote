@@ -83,7 +83,7 @@ export function createAuthRouter(repo: AuthRepository, config: ServerConfig): Ro
       const expiresAt = sessionExpiryIso();
       await repo.createSession({ userId: user.id, tokenHash, expiresAt });
 
-      setSessionCookie(res, req, rawToken, expiresAt);
+      setSessionCookie(res, req, rawToken, expiresAt, config.appUrl);
       res.status(201).json({
         user,
         profile,
@@ -142,7 +142,7 @@ export function createAuthRouter(repo: AuthRepository, config: ServerConfig): Ro
       const expiresAt = sessionExpiryIso();
       await repo.createSession({ userId: user.id, tokenHash, expiresAt });
 
-      setSessionCookie(res, req, rawToken, expiresAt);
+      setSessionCookie(res, req, rawToken, expiresAt, config.appUrl);
       res.json({
         user: {
           id: user.id,
@@ -163,7 +163,7 @@ export function createAuthRouter(repo: AuthRepository, config: ServerConfig): Ro
       if (rawToken) {
         await repo.revokeSessionByTokenHash(hashSessionToken(rawToken));
       }
-      clearSessionCookie(res, req);
+      clearSessionCookie(res, req, config.appUrl);
       res.json({ ok: true });
     } catch (error) {
       next(error);
@@ -182,7 +182,7 @@ export function createAuthRouter(repo: AuthRepository, config: ServerConfig): Ro
       const tokenHash = hashSessionToken(rawToken);
       const found = await repo.findActiveSessionWithUser(tokenHash);
       if (!found) {
-        clearSessionCookie(res, req);
+        clearSessionCookie(res, req, config.appUrl);
         res.json({ authenticated: false, user: null, profile: null });
         return;
       }
@@ -251,7 +251,7 @@ export function createAuthRouter(repo: AuthRepository, config: ServerConfig): Ro
 
       // Revoke every existing session on credential reset
       await repo.revokeAllUserSessions(user.id);
-      clearSessionCookie(res, req);
+      clearSessionCookie(res, req, config.appUrl);
 
       res.json({
         recovered: true,

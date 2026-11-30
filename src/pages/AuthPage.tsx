@@ -55,6 +55,10 @@ export function AuthPage({ mode }: AuthPageProps) {
     } catch (err) {
       if (err instanceof ApiError) {
         setErrorMessage(err.message);
+      } else if (err instanceof TypeError) {
+        setErrorMessage('Unable to reach the server. Please check your connection and try again.');
+      } else if (err instanceof Error && err.message) {
+        setErrorMessage(err.message);
       } else {
         setErrorMessage('Unable to reach the server. Please try again.');
       }

@@ -1,5 +1,6 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { PublicUser, ThemeMode, UserProfile } from '../../shared/schemas';
+import { classifySupabaseError } from './supabaseError';
 import {
   ConflictError,
   type AuthRepository,
@@ -40,7 +41,7 @@ export class SupabaseAuthRepository implements AuthRepository {
       if (userErr.code === '23505') {
         throw new ConflictError('Username is unavailable.');
       }
-      throw new Error(`Failed to create user: ${userErr.message}`);
+      throw classifySupabaseError('Failed to create user', userErr);
     }
 
     const { data: profileRow, error: profileErr } = await this.client
@@ -55,7 +56,7 @@ export class SupabaseAuthRepository implements AuthRepository {
     if (profileErr) {
       // Compensating cleanup so partial user rows are never orphaned
       await this.client.from('users').delete().eq('id', userRow.id);
-      throw new Error(`Failed to create profile: ${profileErr.message}`);
+      throw classifySupabaseError('Failed to create profile', profileErr);
     }
 
     return {
@@ -80,7 +81,7 @@ export class SupabaseAuthRepository implements AuthRepository {
       .maybeSingle();
 
     if (error) {
-      throw new Error(`Failed to query user: ${error.message}`);
+      throw classifySupabaseError('Failed to query user', error);
     }
     if (!data) return null;
 
@@ -102,7 +103,7 @@ export class SupabaseAuthRepository implements AuthRepository {
       .maybeSingle();
 
     if (error) {
-      throw new Error(`Failed to query user by ID: ${error.message}`);
+      throw classifySupabaseError('Failed to query user by ID', error);
     }
     if (!data) return null;
 
@@ -124,7 +125,7 @@ export class SupabaseAuthRepository implements AuthRepository {
       .maybeSingle();
 
     if (error) {
-      throw new Error(`Failed to load profile: ${error.message}`);
+      throw classifySupabaseError('Failed to load profile', error);
     }
     if (!data) return null;
 
@@ -144,7 +145,7 @@ export class SupabaseAuthRepository implements AuthRepository {
       .single();
 
     if (error) {
-      throw new Error(`Failed to update theme: ${error.message}`);
+      throw classifySupabaseError('Failed to update theme', error);
     }
 
     return {
@@ -170,7 +171,7 @@ export class SupabaseAuthRepository implements AuthRepository {
       .single();
 
     if (error) {
-      throw new Error(`Failed to create session: ${error.message}`);
+      throw classifySupabaseError('Failed to create session', error);
     }
 
     return {
@@ -197,7 +198,7 @@ export class SupabaseAuthRepository implements AuthRepository {
       .maybeSingle();
 
     if (sessionErr) {
-      throw new Error(`Failed to validate session: ${sessionErr.message}`);
+      throw classifySupabaseError('Failed to validate session', sessionErr);
     }
     if (!sessionRow) return null;
 
@@ -240,14 +241,14 @@ export class SupabaseAuthRepository implements AuthRepository {
   async revokeSessionByTokenHash(tokenHash: string): Promise<void> {
     const { error } = await this.client.from('sessions').delete().eq('token_hash', tokenHash);
     if (error) {
-      throw new Error(`Failed to revoke session: ${error.message}`);
+      throw classifySupabaseError('Failed to revoke session', error);
     }
   }
 
   async revokeAllUserSessions(userId: string): Promise<void> {
     const { error } = await this.client.from('sessions').delete().eq('user_id', userId);
     if (error) {
-      throw new Error(`Failed to revoke user sessions: ${error.message}`);
+      throw classifySupabaseError('Failed to revoke user sessions', error);
     }
   }
 
@@ -265,7 +266,7 @@ export class SupabaseAuthRepository implements AuthRepository {
       .eq('id', input.userId);
 
     if (error) {
-      throw new Error(`Failed to rotate credentials: ${error.message}`);
+      throw classifySupabaseError('Failed to rotate credentials', error);
     }
   }
 }

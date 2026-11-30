@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowRight,
@@ -9,6 +9,7 @@ import {
   FolderOpen,
   Languages,
   Loader2,
+  RefreshCw,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -24,10 +25,14 @@ import {
   MAX_SOURCE_FILES_PER_JOB,
   SOURCE_ALLOWED_EXTENSIONS,
 } from '../shared/fileValidation';
-import type { FormattingProfileRecord } from '../shared/schemas';
+import type {
+  DashboardSummary,
+  FormattingProfileRecord,
+  NoteRecord,
+  QuotaStatus,
+} from '../shared/schemas';
 import { Button } from '../components/ui/Button';
 import { Card, CardDescription, CardTitle } from '../components/ui/Card';
-import { Dialog } from '../components/ui/Dialog';
 import { CardSkeleton } from '../components/ui/Skeleton';
 import { SwitchSlider } from '../components/ui/SwitchSlider';
 import { UploadPanel, type SelectedUploadFile } from '../components/ui/UploadPanel';
@@ -41,6 +46,12 @@ interface ProfilesResponse {
   customProfiles: FormattingProfileRecord[];
 }
 
+interface GenerateNotesResponse {
+  note: NoteRecord;
+  quota: QuotaStatus;
+  replayed: boolean;
+}
+
 interface ExtractionProgress {
   activeFileName: string;
   stageLabel: string;
@@ -48,8 +59,14 @@ interface ExtractionProgress {
   totalCount: number;
 }
 
+function createIdempotencyKey(): string {
+  return `gen_${crypto.randomUUID().replace(/-/g, '')}`;
+}
+
 export function HomePage() {
   const { user } = useAuth();
+  const navigate = useNavigate();
+
   const [files, setFiles] = useState<SelectedUploadFile[]>([]);
   const [processedByClientId, setProcessedByClientId] = useState<
     Record<string, ProcessedUploadFile>
@@ -61,46 +78,65 @@ export function HomePage() {
 
   const [noteTitle, setNoteTitle] = useState('');
   const [titleManuallyEdited, setTitleManuallyEdited] = useState(false);
-  const [groupChoice, setGroupChoice] = useState<'none' | 'new'>('none');
+  const [groupChoice, setGroupChoice] = useState<string>('none');
   const [newGroupName, setNewGroupName] = useState('');
   const [formattingProfileId, setFormattingProfileId] = useState('default-study-notes');
   const [translateToEnglish, setTranslateToEnglish] = useState(false);
 
   const [profiles, setProfiles] = useState<FormattingProfileRecord[]>([]);
+  const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [dailyQuota, setDailyQuota] = useState(6);
   const [loadingConfig, setLoadingConfig] = useState(true);
-  const [generationDialogOpen, setGenerationDialogOpen] = useState(false);
+
+  const [generating, setGenerating] = useState(false);
+  const [generationStage, setGenerationStage] = useState<string | null>(null);
+  const [generationError, setGenerationError] = useState<string | null>(null);
   const [validationNotice, setValidationNotice] = useState<string | null>(null);
+  const pendingIdempotencyKeyRef = useRef<string | null>(null);
+
+  const loadWorkspaceData = useCallback(async () => {
+    const [health, profileData, dashboardData] = await Promise.all([
+      apiRequest<HealthConfig>('/api/health').catch(() => null),
+      apiRequest<ProfilesResponse>('/api/formatting/profiles').catch(() => null),
+      apiRequest<DashboardSummary>('/api/dashboard').catch(() => null),
+    ]);
+
+    if (health && typeof health.dailyNoteQuota === 'number') {
+      setDailyQuota(health.dailyNoteQuota);
+    }
+    if (profileData) {
+      const allProfiles = [profileData.builtinProfile, ...profileData.customProfiles];
+      setProfiles(allProfiles);
+      setFormattingProfileId((current) =>
+        allProfiles.some((p) => p.id === current) ? current : profileData.builtinProfile.id
+      );
+    }
+    if (dashboardData) {
+      setDashboard(dashboardData);
+      setDailyQuota(dashboardData.quota.dailyLimit);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
-    Promise.all([
-      apiRequest<HealthConfig>('/api/health').catch(() => null),
-      apiRequest<ProfilesResponse>('/api/formatting/profiles').catch(() => null),
-    ])
-      .then(([health, profileData]) => {
-        if (!active) return;
-        if (health && typeof health.dailyNoteQuota === 'number') {
-          setDailyQuota(health.dailyNoteQuota);
-        }
-        if (profileData) {
-          const allProfiles = [profileData.builtinProfile, ...profileData.customProfiles];
-          setProfiles(allProfiles);
-          setFormattingProfileId(profileData.builtinProfile.id);
-        }
-      })
-      .finally(() => {
-        if (active) setLoadingConfig(false);
-      });
+    loadWorkspaceData().finally(() => {
+      if (active) setLoadingConfig(false);
+    });
     return () => {
       active = false;
     };
-  }, []);
+  }, [loadWorkspaceData]);
+
+  // Reset idempotency key whenever generation inputs change
+  const resetIdempotencyKey = () => {
+    pendingIdempotencyKeyRef.current = null;
+  };
 
   const handleFilesChange = (nextFiles: SelectedUploadFile[]) => {
+    resetIdempotencyKey();
+    setGenerationError(null);
     const nextIds = new Set(nextFiles.map((f) => f.id));
 
-    // Clean up deleted staging uploads in background
     for (const prev of files) {
       if (!nextIds.has(prev.id)) {
         const processed = processedByClientId[prev.id];
@@ -151,6 +187,7 @@ export function HomePage() {
     abortControllerRef.current = controller;
     setExtracting(true);
     setValidationNotice(null);
+    setGenerationError(null);
 
     const updatedMap = { ...processedByClientId };
     let hadFailure = false;
@@ -202,6 +239,7 @@ export function HomePage() {
             extractedText: '',
             ocrText: '',
             combinedText: '',
+            segments: [],
             warnings: [],
             errorMessage: message,
             stats: {
@@ -243,17 +281,67 @@ export function HomePage() {
       return;
     }
 
+    setValidationNotice(null);
+    setGenerationError(null);
+
     const resultMap = await runExtractionForPendingFiles();
     if (!resultMap) return;
 
-    const allHaveText = files.some((f) => (editedTextByClientId[f.id] ?? resultMap[f.id]?.combinedText ?? '').trim().length > 0);
-    if (!allHaveText) {
+    const sourcesPayload = files
+      .map((f) => {
+        const processed = resultMap[f.id];
+        const text = (editedTextByClientId[f.id] ?? processed?.combinedText ?? '').trim();
+        if (!processed?.uploadId || !text) return null;
+        const textEdited =
+          editedTextByClientId[f.id] !== undefined &&
+          editedTextByClientId[f.id].trim() !== processed.combinedText.trim();
+        return {
+          uploadId: processed.uploadId,
+          fileName: processed.fileName,
+          text,
+          ...(textEdited ? {} : { segments: processed.segments }),
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+
+    if (sourcesPayload.length === 0) {
       setValidationNotice('No readable text could be extracted from the uploaded files.');
       return;
     }
 
-    setValidationNotice(null);
-    setGenerationDialogOpen(true);
+    if (!pendingIdempotencyKeyRef.current) {
+      pendingIdempotencyKeyRef.current = createIdempotencyKey();
+    }
+
+    setGenerating(true);
+    setGenerationStage('Reserving daily quota and organizing notes with Gemini…');
+
+    try {
+      const response = await apiRequest<GenerateNotesResponse>('/api/notes/generate', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: noteTitle.trim() || deriveNoteTitleFromFilename(files[0].name),
+          formattingProfileId,
+          groupId: groupChoice !== 'none' && groupChoice !== 'new' ? groupChoice : null,
+          newGroupName: groupChoice === 'new' ? newGroupName.trim() : undefined,
+          translateToEnglish,
+          idempotencyKey: pendingIdempotencyKeyRef.current,
+          sources: sourcesPayload,
+        }),
+      });
+
+      pendingIdempotencyKeyRef.current = null;
+      navigate(`/notes/${response.note.id}`);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Note generation failed. Please try again.';
+      setGenerationError(msg);
+      // Refresh dashboard quota so user sees accurate quota preservation
+      void loadWorkspaceData();
+    } finally {
+      setGenerating(false);
+      setGenerationStage(null);
+    }
   };
 
   const handleCancelExtraction = () => {
@@ -268,17 +356,17 @@ export function HomePage() {
     }))
     .filter((entry) => entry.processed !== undefined);
 
-  const selectedProfileName =
-    profiles.find((p) => p.id === formattingProfileId)?.name ?? 'Default Study Notes';
-
   const totalExtractedChars = files.reduce((sum, f) => {
     const txt = editedTextByClientId[f.id] ?? processedByClientId[f.id]?.combinedText ?? '';
     return sum + txt.trim().length;
   }, 0);
 
+  const usedToday = dashboard?.quota.usedToday ?? 0;
+  const quotaReached = usedToday >= dailyQuota;
+
   return (
-    <div className="space-y-8">
-      <section className="flex flex-col gap-3 border-b border-[var(--border-hairline)] pb-6 sm:flex-row sm:items-end sm:justify-between">
+    <div className="space-y-6">
+      <section className="flex flex-col gap-3 border-b border-[var(--border-hairline)] pb-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)] sm:text-3xl">
             Welcome, {user?.username}
@@ -286,7 +374,7 @@ export function HomePage() {
           <p className="mt-1 text-sm text-[var(--text-secondary)]">
             Daily allowance:{' '}
             <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
-              0 / {dailyQuota}
+              {usedToday} / {dailyQuota}
             </span>{' '}
             note generations used · Resets in{' '}
             <span className="font-mono tabular-nums">{formatUtcResetTime()}</span>
@@ -314,10 +402,10 @@ export function HomePage() {
         <Card className="lg:col-span-7">
           <CardTitle>Quick upload</CardTitle>
           <CardDescription>
-            Upload lesson files, extract and verify source text, and configure formatting options.
+            Upload lesson files, verify extracted text, and generate structured study notes.
           </CardDescription>
 
-          <div className="mt-5 space-y-5">
+          <div className="mt-4 space-y-4">
             <UploadPanel
               label="Lesson source files"
               helperText="Supports PPTX, DOCX, PDF, TXT, MD, and PNG/JPG/JPEG scans (10 MB max per file, 30 MB batch)."
@@ -329,7 +417,7 @@ export function HomePage() {
               onFilesChange={handleFilesChange}
             />
 
-            {files.length > 0 && !extracting ? (
+            {files.length > 0 && !extracting && !generating ? (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5">
                 <span className="text-xs text-[var(--text-secondary)]">
                   {extractedFiles.length === files.length
@@ -340,7 +428,7 @@ export function HomePage() {
                   variant="secondary"
                   size="sm"
                   onClick={() => void runExtractionForPendingFiles()}
-                  disabled={extracting}
+                  disabled={extracting || generating}
                 >
                   <FileSearch className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>
@@ -380,6 +468,20 @@ export function HomePage() {
               </div>
             ) : null}
 
+            {generating && generationStage ? (
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex items-center gap-2.5 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)]/35 px-3.5 py-3 text-xs text-[var(--text-primary)]"
+              >
+                <Loader2
+                  className="h-4 w-4 shrink-0 animate-spin text-[var(--accent-primary)]"
+                  aria-hidden="true"
+                />
+                <span>{generationStage}</span>
+              </div>
+            ) : null}
+
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="sm:col-span-2">
                 <label
@@ -393,6 +495,7 @@ export function HomePage() {
                   type="text"
                   value={noteTitle}
                   onChange={(e) => {
+                    resetIdempotencyKey();
                     setNoteTitle(e.target.value);
                     setTitleManuallyEdited(e.target.value.trim().length > 0);
                   }}
@@ -411,10 +514,18 @@ export function HomePage() {
                 <select
                   id="home-group-select"
                   value={groupChoice}
-                  onChange={(e) => setGroupChoice(e.target.value as 'none' | 'new')}
+                  onChange={(e) => {
+                    resetIdempotencyKey();
+                    setGroupChoice(e.target.value);
+                  }}
                   className="mt-1.5 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
                 >
                   <option value="none">Ungrouped</option>
+                  {dashboard?.groups.map((grp) => (
+                    <option key={grp.id} value={grp.id}>
+                      {grp.name} ({grp.noteCount})
+                    </option>
+                  ))}
                   <option value="new">+ Create a new group</option>
                 </select>
               </div>
@@ -429,7 +540,10 @@ export function HomePage() {
                 <select
                   id="home-profile-select"
                   value={formattingProfileId}
-                  onChange={(e) => setFormattingProfileId(e.target.value)}
+                  onChange={(e) => {
+                    resetIdempotencyKey();
+                    setFormattingProfileId(e.target.value);
+                  }}
                   className="mt-1.5 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
                 >
                   {profiles.length > 0 ? (
@@ -456,7 +570,10 @@ export function HomePage() {
                     id="home-new-group-name"
                     type="text"
                     value={newGroupName}
-                    onChange={(e) => setNewGroupName(e.target.value)}
+                    onChange={(e) => {
+                      resetIdempotencyKey();
+                      setNewGroupName(e.target.value);
+                    }}
                     placeholder="e.g. Biology, Calculus, Philippine History"
                     className="mt-1.5 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/65 focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
                   />
@@ -467,7 +584,10 @@ export function HomePage() {
                 <SwitchSlider
                   id="home-translate-english-slider"
                   checked={translateToEnglish}
-                  onChange={setTranslateToEnglish}
+                  onChange={(checked) => {
+                    resetIdempotencyKey();
+                    setTranslateToEnglish(checked);
+                  }}
                   label="Translate foreign material to English"
                   description="Generates English study notes while keeping key original terms in parentheses — for example: good (galing)."
                 />
@@ -478,7 +598,8 @@ export function HomePage() {
                       aria-hidden="true"
                     />
                     <span>
-                      Bilingual mode active: non-English passages will be translated into clear English with important source vocabulary preserved in parentheses, e.g.{' '}
+                      Bilingual mode active: non-English passages will be translated into clear
+                      English with important source vocabulary preserved in parentheses, e.g.{' '}
                       <strong className="font-semibold">good (galing)</strong>.
                     </span>
                   </div>
@@ -486,7 +607,6 @@ export function HomePage() {
               </div>
             </div>
 
-            {/* Extracted Text & OCR Review Section */}
             {extractedFiles.length > 0 ? (
               <div className="space-y-3 border-t border-[var(--border-hairline)] pt-4">
                 <div className="flex items-center justify-between gap-2">
@@ -567,12 +687,13 @@ export function HomePage() {
                               id={`extracted-preview-${selected.id}`}
                               rows={4}
                               value={text}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                resetIdempotencyKey();
                                 setEditedTextByClientId((prev) => ({
                                   ...prev,
                                   [selected.id]: e.target.value,
-                                }))
-                              }
+                                }));
+                              }}
                               placeholder="No text extracted — edit manually if needed."
                               className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 font-mono text-xs leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
                             />
@@ -591,6 +712,24 @@ export function HomePage() {
               </p>
             ) : null}
 
+            {generationError ? (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-500/35 bg-red-500/10 p-3 text-xs text-red-700 dark:text-red-300"
+              >
+                <span>{generationError}</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={generating || extracting}
+                  onClick={() => void handleGenerateClick()}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Retry generation</span>
+                </Button>
+              </div>
+            ) : null}
+
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-4">
               <p className="text-xs text-[var(--text-secondary)]">
                 Source bytes stay in private storage. Extracted text is sent to Gemini only on generation.
@@ -598,11 +737,20 @@ export function HomePage() {
               <Button
                 variant="primary"
                 size="lg"
-                loading={extracting}
+                loading={extracting || generating}
+                disabled={quotaReached && !pendingIdempotencyKeyRef.current}
                 onClick={() => void handleGenerateClick()}
               >
                 <Sparkles className="h-4 w-4" aria-hidden="true" />
-                <span>{extracting ? 'Extracting…' : 'Generate Notes'}</span>
+                <span>
+                  {extracting
+                    ? 'Extracting…'
+                    : generating
+                      ? 'Generating…'
+                      : quotaReached
+                        ? 'Daily quota reached'
+                        : 'Generate Notes'}
+                </span>
               </Button>
             </div>
           </div>
@@ -628,13 +776,13 @@ export function HomePage() {
                 <div>
                   <dt className="text-xs text-[var(--text-secondary)]">Total saved notes</dt>
                   <dd className="mt-1 font-mono text-2xl font-bold tabular-nums text-[var(--text-primary)]">
-                    0
+                    {dashboard?.totalNotes ?? 0}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-xs text-[var(--text-secondary)]">Daily limit</dt>
+                  <dt className="text-xs text-[var(--text-secondary)]">Remaining today</dt>
                   <dd className="mt-1 font-mono text-2xl font-bold tabular-nums text-[var(--text-primary)]">
-                    {dailyQuota} / day
+                    {dashboard?.quota.remaining ?? dailyQuota} / {dailyQuota}
                   </dd>
                 </div>
               </dl>
@@ -646,14 +794,35 @@ export function HomePage() {
               <BookOpen className="h-4 w-4 text-[var(--accent-primary)]" aria-hidden="true" />
               <CardTitle>Recent notes</CardTitle>
             </div>
-            <div className="mt-3 rounded-lg bg-[var(--bg-subtle)]/65 p-5 text-center">
-              <p className="text-sm font-medium text-[var(--text-primary)]">
-                Your three most recent notes will appear here.
-              </p>
-              <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                Upload lesson slides, handouts, or scans on the left to extract and prepare material.
-              </p>
-            </div>
+            {dashboard && dashboard.recentNotes.length > 0 ? (
+              <ul className="mt-3 divide-y divide-[var(--border-hairline)]">
+                {dashboard.recentNotes.map((note) => (
+                  <li key={note.id} className="py-3 first:pt-1 last:pb-0">
+                    <Link
+                      to={`/notes/${note.id}`}
+                      className="group block rounded-lg focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+                    >
+                      <p className="truncate text-sm font-semibold text-[var(--text-primary)] group-hover:text-[var(--accent-primary)]">
+                        {note.title}
+                      </p>
+                      <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                        {note.groupName ?? 'Ungrouped'} · {note.formattingProfileName} ·{' '}
+                        {new Date(note.updatedAt).toLocaleDateString()}
+                      </p>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="mt-3 rounded-lg bg-[var(--bg-subtle)]/65 p-5 text-center">
+                <p className="text-sm font-medium text-[var(--text-primary)]">
+                  Your three most recent notes will appear here.
+                </p>
+                <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                  Upload lesson slides, handouts, or scans on the left to generate your first note.
+                </p>
+              </div>
+            )}
           </Card>
 
           <Card>
@@ -661,64 +830,32 @@ export function HomePage() {
               <FolderOpen className="h-4 w-4 text-[var(--accent-primary)]" aria-hidden="true" />
               <CardTitle>Most-used groups</CardTitle>
             </div>
-            <div className="mt-3 rounded-lg bg-[var(--bg-subtle)]/65 p-5 text-center">
-              <p className="text-sm font-medium text-[var(--text-primary)]">
-                No study groups created yet.
-              </p>
-              <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                Create subject groups like Biology or Calculus to keep notes organized.
-              </p>
-            </div>
+            {dashboard && dashboard.topGroups.length > 0 ? (
+              <ul className="mt-3 divide-y divide-[var(--border-hairline)]">
+                {dashboard.topGroups.map((grp) => (
+                  <li key={grp.id} className="flex items-center justify-between py-2.5 first:pt-1 last:pb-0 text-sm">
+                    <span className="truncate font-medium text-[var(--text-primary)]">
+                      {grp.name}
+                    </span>
+                    <span className="font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                      {grp.noteCount} {grp.noteCount === 1 ? 'note' : 'notes'}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="mt-3 rounded-lg bg-[var(--bg-subtle)]/65 p-5 text-center">
+                <p className="text-sm font-medium text-[var(--text-primary)]">
+                  No study groups with notes yet.
+                </p>
+                <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                  Create subject groups like Biology or Calculus to keep notes organized.
+                </p>
+              </div>
+            )}
           </Card>
         </div>
       </section>
-
-      <Dialog
-        open={generationDialogOpen}
-        onClose={() => setGenerationDialogOpen(false)}
-        title="Source material verified — Ready for Phase 4"
-        description="Files passed signed upload, magic-byte validation, and text/OCR extraction."
-      >
-        <div className="space-y-4 text-sm text-[var(--text-secondary)]">
-          <dl className="grid grid-cols-2 gap-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 text-xs">
-            <div>
-              <dt className="text-[var(--text-secondary)]">Note title</dt>
-              <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">
-                {noteTitle.trim() || 'Untitled Study Notes'}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[var(--text-secondary)]">Formatting profile</dt>
-              <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">
-                {selectedProfileName}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[var(--text-secondary)]">Extracted text</dt>
-              <dd className="mt-0.5 font-mono font-semibold tabular-nums text-[var(--text-primary)]">
-                {totalExtractedChars.toLocaleString()} chars ({files.length} file
-                {files.length === 1 ? '' : 's'})
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[var(--text-secondary)]">Translation mode</dt>
-              <dd className="mt-0.5 font-semibold text-[var(--text-primary)]">
-                {translateToEnglish ? 'English + (original term)' : 'Original language'}
-              </dd>
-            </div>
-          </dl>
-          <p>
-            Phase 4 will send your verified text and formatting rules to Gemini on the server,
-            enforce the atomic {dailyQuota}/day UTC quota, save structured Tiptap JSON, and export
-            the first DOCX revision.
-          </p>
-          <div className="flex justify-end pt-2">
-            <Button variant="primary" onClick={() => setGenerationDialogOpen(false)}>
-              Done
-            </Button>
-          </div>
-        </div>
-      </Dialog>
     </div>
   );
 }

@@ -15,8 +15,9 @@ import {
   verifyRecoveryKey,
 } from './crypto';
 import { SlidingWindowRateLimiter } from './rateLimit';
-import { loadServerConfig } from '../env';
+import { loadServerConfig, normalizeSupabaseUrl } from '../env';
 import { LocalDevAuthRepository } from '../db/localDevRepo';
+import { classifySupabaseError, DatabaseConfigurationError } from '../db/supabaseError';
 import { createApp } from '../app';
 import { registerSchema, usernameSchema } from '../../shared/schemas';
 
@@ -91,6 +92,53 @@ test('env validation enforces Supabase credentials in production', () => {
   });
   assert.equal(prodConfig.backendMode, 'supabase');
   assert.equal(prodConfig.dailyNoteQuota, 6);
+});
+
+test('normalizeSupabaseUrl strips /rest/v1 paths, quotes, and converts dashboard URLs', () => {
+  assert.equal(
+    normalizeSupabaseUrl('https://projref123.supabase.co/rest/v1/'),
+    'https://projref123.supabase.co'
+  );
+  assert.equal(
+    normalizeSupabaseUrl('"https://projref123.supabase.co/auth/v1"'),
+    'https://projref123.supabase.co'
+  );
+  assert.equal(
+    normalizeSupabaseUrl('https://supabase.com/dashboard/project/projref123/settings/api'),
+    'https://projref123.supabase.co'
+  );
+  assert.equal(
+    normalizeSupabaseUrl('https://custom-proxy.example.com/supabase/rest/v1'),
+    'https://custom-proxy.example.com/supabase'
+  );
+});
+
+test('classifySupabaseError identifies missing schema, bad key, RLS, and bad URL safely', () => {
+  const missingTable = classifySupabaseError('Failed to query user', {
+    code: 'PGRST205',
+    message: "Could not find the table 'public.users' in the schema cache",
+  });
+  assert.ok(missingTable instanceof DatabaseConfigurationError);
+  assert.match(missingTable.message, /0001_initial_schema\.sql/);
+
+  const badKey = classifySupabaseError('Failed to query user', {
+    message: 'Invalid API key',
+  });
+  assert.ok(badKey instanceof DatabaseConfigurationError);
+  assert.match(badKey.message, /SUPABASE_SERVICE_ROLE_KEY/);
+
+  const rlsDenied = classifySupabaseError('Failed to create user', {
+    code: '42501',
+    message: 'new row violates row-level security policy for table "users"',
+  });
+  assert.ok(rlsDenied instanceof DatabaseConfigurationError);
+  assert.match(rlsDenied.message, /service_role/);
+
+  const badPath = classifySupabaseError('Failed to query user', {
+    message: 'Invalid path specified in request URL',
+  });
+  assert.ok(badPath instanceof DatabaseConfigurationError);
+  assert.match(badPath.message, /SUPABASE_URL/);
 });
 
 test('end-to-end Phase 1 auth routes: register, duplicate rejection, protected routes, logout, recovery rotation, CSRF', async () => {
@@ -262,3 +310,55 @@ test('end-to-end Phase 1 auth routes: register, duplicate rejection, protected r
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test('session cookie sets Secure; SameSite=None; Partitioned for HTTPS Origin behind HTTP proxy', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-cookie-test-'));
+  const repo = new LocalDevAuthRepository(path.join(tempDir, 'auth.json'));
+  const config = loadServerConfig({
+    NODE_ENV: 'test',
+    APP_URL: 'https://ais-dev-example.run.app',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+  });
+  const app = createApp({ repo, config });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const httpsOriginRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Origin: 'https://ais-dev-example.run.app',
+      },
+      body: JSON.stringify({
+        username: 'iframe_student',
+        password: 'StudyPassword1!',
+        confirmPassword: 'StudyPassword1!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(httpsOriginRes.status, 201);
+    const cookieHeader = httpsOriginRes.headers.get('set-cookie') ?? '';
+    assert.match(cookieHeader, /Secure/);
+    assert.match(cookieHeader, /SameSite=None/);
+    assert.match(cookieHeader, /Partitioned/);
+
+    const localHttpRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        'X-Requested-With': 'FolioNote',
+      },
+    });
+    assert.equal(localHttpRes.status, 200);
+    const localCookie = localHttpRes.headers.get('set-cookie') ?? '';
+    assert.match(localCookie, /SameSite=Lax/);
+    assert.doesNotMatch(localCookie, /SameSite=None/);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
