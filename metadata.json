@@ -1,0 +1,6 @@
+{
+  "name": "FolioNote — AI Study Notes & Quiz Platform",
+  "description": "Text-first study platform that turns teacher-provided materials into structured, editable study notes, DOCX exports, and grounded quizzes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
