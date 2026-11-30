@@ -75,6 +75,21 @@ export const updateThemeSchema = z.object({
   theme: themeSchema,
 });
 
+export const rotateRecoveryKeySchema = z.object({
+  password: z.string().min(1, 'Current password is required.').max(128),
+});
+
+export const deleteAccountSchema = z.object({
+  password: z.string().min(1, 'Current password is required.').max(128),
+  usernameConfirmation: z
+    .string()
+    .transform((v) => normalizeUsername(v))
+    .refine((v) => v.length >= 1, 'Type your username to confirm deletion.'),
+  confirmPermanentDeletion: z
+    .boolean()
+    .refine((v) => v === true, 'Confirm that you understand account deletion is permanent.'),
+});
+
 export interface PublicUser {
   id: string;
   username: string;
@@ -617,6 +632,73 @@ export interface QuizSummaryRecord {
   bestScore: number | null;
   lastAttemptAt: string | null;
   createdAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Admin Account & Quota Management
+// ---------------------------------------------------------------------------
+
+export const adminBootstrapSchema = z
+  .object({
+    password: passwordSchema,
+    confirmPassword: z.string().min(1, 'Please confirm the admin password.'),
+  })
+  .refine((data) => data.password === data.confirmPassword, {
+    message: 'Passwords do not match.',
+    path: ['confirmPassword'],
+  });
+
+export const adminLoginSchema = z.object({
+  username: z
+    .string()
+    .transform((v) => normalizeUsername(v))
+    .refine((v) => v.length >= 1, 'Username is required.'),
+  password: z.string().min(1, 'Password is required.').max(128),
+});
+
+export const adminRotatePasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1, 'Current password is required.').max(128),
+    newPassword: passwordSchema,
+    confirmNewPassword: z.string().min(1, 'Please confirm the new password.'),
+  })
+  .refine((data) => data.newPassword === data.confirmNewPassword, {
+    message: 'New passwords do not match.',
+    path: ['confirmNewPassword'],
+  });
+
+export const adminLimitTargetSchema = z.enum(['notes', 'quizzes', 'rate_limits', 'all']);
+export type AdminLimitTarget = z.infer<typeof adminLimitTargetSchema>;
+
+export const adminResetLimitsSchema = z.object({
+  username: z
+    .string()
+    .transform((v) => normalizeUsername(v))
+    .refine((v) => v.length >= 1, 'Username is required.'),
+  target: adminLimitTargetSchema.default('all'),
+});
+
+export interface AdminUserLimitSummary {
+  id: string;
+  username: string;
+  deletionStatus: 'active' | 'pending_deletion';
+  createdAt: string;
+  noteQuota: QuotaStatus;
+  totalActiveNoteUsage: number;
+  quizQuota: QuotaStatus;
+  totalActiveQuizUsage: number;
+}
+
+export interface AdminSessionStatus {
+  authenticated: boolean;
+  admin: { username: string } | null;
+  needsSetup: boolean;
+  envPasswordConfigured: boolean;
+  adminUsername: string;
+  quotas: {
+    dailyNoteQuota: number;
+    dailyQuizQuota: number;
+  };
 }
 
 

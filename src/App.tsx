@@ -4,6 +4,7 @@ import { AppShell } from './components/AppShell';
 import { RecoveryKeyModal } from './components/RecoveryKeyModal';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
+import { AdminPage } from './pages/AdminPage';
 import { AuthPage } from './pages/AuthPage';
 import { FormattingPage } from './pages/FormattingPage';
 import { HomePage } from './pages/HomePage';
@@ -60,7 +61,7 @@ function AppRoutes() {
     acknowledgeRecoveryKey();
     if (reason === 'recovery') {
       navigate('/login', { replace: true });
-    } else {
+    } else if (reason !== 'rotation') {
       navigate('/', { replace: true });
     }
   };
@@ -100,6 +101,7 @@ function AppRoutes() {
           }
         />
         <Route path="/privacy" element={<PrivacyPage />} />
+        <Route path="/admin" element={<AdminPage />} />
 
         <Route
           path="/"

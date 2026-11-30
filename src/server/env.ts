@@ -13,6 +13,8 @@ const envSchema = z.object({
   DAILY_NOTE_QUOTA: z.coerce.number().int().min(1).max(100).default(6),
   DAILY_QUIZ_QUOTA: z.coerce.number().int().min(1).max(200).default(20),
   SESSION_TTL_DAYS: z.coerce.number().int().min(1).max(60).default(14),
+  ADMIN_USERNAME: z.string().optional().default('admin'),
+  ADMIN_PASSWORD: z.string().optional().default(''),
   ALLOW_LOCAL_DEV_STORE: z.string().optional().default('false'),
 });
 
@@ -28,6 +30,8 @@ export interface ServerConfig {
   dailyNoteQuota: number;
   dailyQuizQuota: number;
   sessionTtlDays: number;
+  adminUsername: string;
+  adminPassword: string;
   backendMode: 'supabase' | 'local-dev';
 }
 
@@ -97,7 +101,19 @@ export function loadServerConfig(envInput: NodeJS.ProcessEnv = process.env): Ser
   const supabaseServiceRoleKey = stripWrappingQuotes(raw.SUPABASE_SERVICE_ROLE_KEY);
   const geminiApiKey = stripWrappingQuotes(raw.GEMINI_API_KEY);
   const geminiModel = stripWrappingQuotes(raw.GEMINI_MODEL);
-  const appUrl = stripWrappingQuotes(raw.APP_URL);
+  const vercelHost = stripWrappingQuotes(
+    envInput.VERCEL_PROJECT_PRODUCTION_URL ?? envInput.VERCEL_URL ?? ''
+  );
+  const appUrl =
+    stripWrappingQuotes(raw.APP_URL) ||
+    (vercelHost
+      ? vercelHost.startsWith('http://') || vercelHost.startsWith('https://')
+        ? vercelHost
+        : `https://${vercelHost}`
+      : '');
+  const adminUsernameRaw = stripWrappingQuotes(raw.ADMIN_USERNAME).toLowerCase();
+  const adminUsername = adminUsernameRaw || 'admin';
+  const adminPassword = stripWrappingQuotes(raw.ADMIN_PASSWORD);
 
   const supabaseConfigured =
     supabaseUrl.length > 0 && supabaseServiceRoleKey.length > 0;
@@ -120,6 +136,8 @@ export function loadServerConfig(envInput: NodeJS.ProcessEnv = process.env): Ser
     dailyNoteQuota: raw.DAILY_NOTE_QUOTA,
     dailyQuizQuota: raw.DAILY_QUIZ_QUOTA,
     sessionTtlDays: raw.SESSION_TTL_DAYS,
+    adminUsername,
+    adminPassword,
     backendMode: supabaseConfigured ? 'supabase' : 'local-dev',
   };
 }

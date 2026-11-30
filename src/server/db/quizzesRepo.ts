@@ -76,6 +76,10 @@ export interface QuizzesRepository {
     attemptId: string,
     userId: string
   ): Promise<QuizAttemptRecord | null>;
+
+  purgeUserQuizzesData(userId: string): Promise<void>;
+  getTotalActiveQuizUsageCount(userId: string): Promise<number>;
+  resetUserQuizLimits(userId: string): Promise<{ releasedCount: number }>;
 }
 
 interface LocalQuizzesStoreData {
@@ -423,6 +427,49 @@ export class LocalDevQuizzesRepository implements QuizzesRepository {
       payload: found.payload,
       submittedAt: found.submittedAt,
     };
+  }
+
+  async purgeUserQuizzesData(userId: string): Promise<void> {
+    await this.runSerialized(() => {
+      const prevQuizzes = this.data.quizzes.length;
+      const prevAttempts = this.data.attempts.length;
+      const prevUsage = this.data.quizUsage.length;
+
+      this.data.attempts = this.data.attempts.filter((a) => a.userId !== userId);
+      this.data.quizUsage = this.data.quizUsage.filter((u) => u.userId !== userId);
+      this.data.quizzes = this.data.quizzes.filter((q) => q.userId !== userId);
+
+      if (
+        this.data.quizzes.length !== prevQuizzes ||
+        this.data.attempts.length !== prevAttempts ||
+        this.data.quizUsage.length !== prevUsage
+      ) {
+        this.persist();
+      }
+    });
+  }
+
+  async getTotalActiveQuizUsageCount(userId: string): Promise<number> {
+    return this.data.quizUsage.filter(
+      (u) => u.userId === userId && (u.status === 'reserved' || u.status === 'succeeded')
+    ).length;
+  }
+
+  async resetUserQuizLimits(userId: string): Promise<{ releasedCount: number }> {
+    return this.runSerialized(() => {
+      let releasedCount = 0;
+      for (const entry of this.data.quizUsage) {
+        if (entry.userId === userId && (entry.status === 'reserved' || entry.status === 'succeeded')) {
+          entry.status = 'released';
+          entry.quizId = null;
+          releasedCount += 1;
+        }
+      }
+      if (releasedCount > 0) {
+        this.persist();
+      }
+      return { releasedCount };
+    });
   }
 }
 
@@ -864,5 +911,80 @@ export class SupabaseQuizzesRepository implements QuizzesRepository {
     }
     if (!data) return null;
     return this.mapSupabaseAttempt(data as Record<string, unknown>);
+  }
+
+  async purgeUserQuizzesData(userId: string): Promise<void> {
+    const { error: delAttemptsErr } = await this.client
+      .from('quiz_attempts')
+      .delete()
+      .eq('user_id', userId);
+    if (delAttemptsErr) {
+      throw classifySupabaseError('Failed to delete quiz attempts', delAttemptsErr);
+    }
+
+    const { error: delUsageErr } = await this.client
+      .from('quiz_usage')
+      .delete()
+      .eq('user_id', userId);
+    if (delUsageErr && !this.isMissingMigration0004(delUsageErr)) {
+      throw classifySupabaseError('Failed to delete quiz usage records', delUsageErr);
+    }
+
+    for (const [key, entry] of this.fallbackReservations.entries()) {
+      if (entry.userId === userId) {
+        this.fallbackReservations.delete(key);
+      }
+    }
+
+    const { error: delQuizzesErr } = await this.client
+      .from('quizzes')
+      .delete()
+      .eq('user_id', userId);
+    if (delQuizzesErr) {
+      throw classifySupabaseError('Failed to delete user quizzes', delQuizzesErr);
+    }
+  }
+
+  async getTotalActiveQuizUsageCount(userId: string): Promise<number> {
+    const { count, error } = await this.client
+      .from('quiz_usage')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', userId)
+      .in('status', ['reserved', 'succeeded']);
+
+    if (error) {
+      if (this.isMissingMigration0004(error)) {
+        return 0;
+      }
+      throw classifySupabaseError('Failed to count active quiz usage', error);
+    }
+    return count ?? 0;
+  }
+
+  async resetUserQuizLimits(userId: string): Promise<{ releasedCount: number }> {
+    let releasedCount = 0;
+    for (const entry of this.fallbackReservations.values()) {
+      if (entry.userId === userId && (entry.status === 'reserved' || entry.status === 'succeeded')) {
+        entry.status = 'released';
+        entry.quizId = null;
+        releasedCount += 1;
+      }
+    }
+
+    const { data, error } = await this.client
+      .from('quiz_usage')
+      .update({ status: 'released', quiz_id: null })
+      .eq('user_id', userId)
+      .in('status', ['reserved', 'succeeded'])
+      .select('id');
+
+    if (error) {
+      if (this.isMissingMigration0004(error)) {
+        return { releasedCount };
+      }
+      throw classifySupabaseError('Failed to reset user quiz limits', error);
+    }
+
+    return { releasedCount: releasedCount + (Array.isArray(data) ? data.length : 0) };
   }
 }

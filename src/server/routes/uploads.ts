@@ -9,13 +9,13 @@ import {
   ocrResultUpdateSchema,
   uploadIntentRequestSchema,
 } from '../../shared/schemas';
-import { SlidingWindowRateLimiter } from '../auth/rateLimit';
+import { registerUserRateLimiter, SlidingWindowRateLimiter } from '../auth/rateLimit';
 import type { AuthRepository } from '../db/types';
 import type { WorkspaceRepository } from '../db/workspaceRepo';
 import { createRequireAuth } from '../middleware/auth';
 import { parseDocumentBuffer } from '../parsers/documentParser';
 
-const uploadLimiter = new SlidingWindowRateLimiter(60_000, 60);
+const uploadLimiter = registerUserRateLimiter(new SlidingWindowRateLimiter(60, 60_000));
 
 export function createUploadsRouter(
   authRepo: AuthRepository,

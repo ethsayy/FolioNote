@@ -1,9 +1,14 @@
+import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { hashSessionToken } from '../auth/crypto';
 import type { AuthRepository, StoredSession } from '../db/types';
+import type { ServerConfig } from '../env';
 import type { PublicUser, UserProfile } from '../../shared/schemas';
 
 export const SESSION_COOKIE_NAME = 'fn_session';
+export const ADMIN_SESSION_COOKIE_NAME = 'fn_admin_session';
+
+const EPHEMERAL_ADMIN_HMAC_SECRET = crypto.randomBytes(32).toString('hex');
 
 export interface AuthContext {
   user: PublicUser;
@@ -11,10 +16,16 @@ export interface AuthContext {
   session: StoredSession;
 }
 
+export interface AdminAuthContext {
+  username: string;
+  sessionId: string;
+}
+
 declare global {
   namespace Express {
     interface Request {
       auth?: AuthContext;
+      adminAuth?: AdminAuthContext;
     }
   }
 }
@@ -90,22 +101,19 @@ export function isHttpsRequest(req: Request, appUrl = ''): boolean {
   return false;
 }
 
-export function setSessionCookie(
+function setNamedCookie(
   res: Response,
   req: Request,
-  rawToken: string,
-  expiresAtIso: string,
+  name: string,
+  value: string,
+  maxAgeSec: number,
   appUrl = ''
 ): void {
-  const maxAgeSec = Math.max(
-    0,
-    Math.floor((Date.parse(expiresAtIso) - Date.now()) / 1000)
-  );
   const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    `${name}=${encodeURIComponent(value)}`,
     'Path=/',
     'HttpOnly',
-    `Max-Age=${maxAgeSec}`,
+    `Max-Age=${Math.max(0, maxAgeSec)}`,
   ];
 
   if (isHttpsRequest(req, appUrl)) {
@@ -117,21 +125,113 @@ export function setSessionCookie(
   res.append('Set-Cookie', parts.join('; '));
 }
 
-export function clearSessionCookie(res: Response, req: Request, appUrl = ''): void {
-  const parts = [
-    `${SESSION_COOKIE_NAME}=`,
-    'Path=/',
-    'HttpOnly',
-    'Max-Age=0',
-  ];
+export function setSessionCookie(
+  res: Response,
+  req: Request,
+  rawToken: string,
+  expiresAtIso: string,
+  appUrl = ''
+): void {
+  const maxAgeSec = Math.max(
+    0,
+    Math.floor((Date.parse(expiresAtIso) - Date.now()) / 1000)
+  );
+  setNamedCookie(res, req, SESSION_COOKIE_NAME, rawToken, maxAgeSec, appUrl);
+}
 
-  if (isHttpsRequest(req, appUrl)) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
+export function clearSessionCookie(res: Response, req: Request, appUrl = ''): void {
+  setNamedCookie(res, req, SESSION_COOKIE_NAME, '', 0, appUrl);
+}
+
+export function setAdminSessionCookie(
+  res: Response,
+  req: Request,
+  rawToken: string,
+  expiresAtIso: string,
+  appUrl = ''
+): void {
+  const maxAgeSec = Math.max(
+    0,
+    Math.floor((Date.parse(expiresAtIso) - Date.now()) / 1000)
+  );
+  setNamedCookie(res, req, ADMIN_SESSION_COOKIE_NAME, rawToken, maxAgeSec, appUrl);
+}
+
+export function clearAdminSessionCookie(res: Response, req: Request, appUrl = ''): void {
+  setNamedCookie(res, req, ADMIN_SESSION_COOKIE_NAME, '', 0, appUrl);
+}
+
+function getAdminHmacSecret(config: ServerConfig): string {
+  const envSecret = process.env.ADMIN_SESSION_SECRET?.trim();
+  if (envSecret) return envSecret;
+  if (config.adminPassword) {
+    return crypto
+      .createHash('sha256')
+      .update(`folionote-admin:${config.adminUsername}:${config.adminPassword}`)
+      .digest('hex');
+  }
+  return EPHEMERAL_ADMIN_HMAC_SECRET;
+}
+
+export function createStatelessAdminToken(
+  username: string,
+  expiresAtIso: string,
+  config: ServerConfig
+): string {
+  const expMs = Date.parse(expiresAtIso);
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const payload = Buffer.from(JSON.stringify({ u: username, exp: expMs, n: nonce }), 'utf8').toString(
+    'base64url'
+  );
+  const sig = crypto
+    .createHmac('sha256', getAdminHmacSecret(config))
+    .update(payload)
+    .digest('base64url');
+  return `stateless.${payload}.${sig}`;
+}
+
+export function verifyStatelessAdminToken(
+  rawToken: string,
+  config: ServerConfig
+): { username: string; sessionId: string } | null {
+  if (!config.adminPassword || !rawToken.startsWith('stateless.')) {
+    return null;
+  }
+  const parts = rawToken.split('.');
+  if (parts.length !== 3) return null;
+  const [, payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getAdminHmacSecret(config))
+    .update(payload)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
   }
 
-  res.append('Set-Cookie', parts.join('; '));
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      u?: string;
+      exp?: number;
+      n?: string;
+    };
+    if (
+      typeof decoded.u !== 'string' ||
+      decoded.u !== config.adminUsername ||
+      typeof decoded.exp !== 'number' ||
+      decoded.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return {
+      username: decoded.u,
+      sessionId: `stateless:${decoded.n ?? 'session'}`,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function verifyCsrfOrigin(appUrl: string) {
@@ -214,6 +314,51 @@ export function createRequireAuth(repo: AuthRepository, appUrl = '') {
       req.auth = found;
       // Fire-and-forget session activity touch
       void repo.touchSession(found.session.id).catch(() => {});
+      next();
+    } catch (error) {
+      next(error);
+    }
+  };
+}
+
+export async function resolveAdminSession(
+  req: Request,
+  repo: AuthRepository,
+  config: ServerConfig
+): Promise<AdminAuthContext | null> {
+  const cookies = parseCookies(req.headers.cookie);
+  const rawToken = cookies[ADMIN_SESSION_COOKIE_NAME];
+  if (!rawToken) {
+    return null;
+  }
+
+  if (rawToken.startsWith('stateless.')) {
+    return verifyStatelessAdminToken(rawToken, config);
+  }
+
+  const tokenHash = hashSessionToken(rawToken);
+  const found = await repo.findActiveAdminSession(tokenHash);
+  if (!found || found.username !== config.adminUsername) {
+    return null;
+  }
+
+  void repo.touchAdminSession(found.id).catch(() => {});
+  return {
+    username: found.username,
+    sessionId: found.id,
+  };
+}
+
+export function createRequireAdmin(repo: AuthRepository, config: ServerConfig) {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const admin = await resolveAdminSession(req, repo, config);
+      if (!admin) {
+        clearAdminSessionCookie(res, req, config.appUrl);
+        res.status(401).json({ error: 'Admin authentication required.' });
+        return;
+      }
+      req.adminAuth = admin;
       next();
     } catch (error) {
       next(error);

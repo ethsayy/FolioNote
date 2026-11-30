@@ -13,7 +13,7 @@ import {
 import { sanitizeTiptapDoc } from '../../shared/tiptapSanitizer';
 import { GeminiConfigurationError, GeminiUpstreamError } from '../ai/geminiClient';
 import { generateStudyNoteWithGemini, type GenerateStudyNoteFn } from '../ai/noteGenerator';
-import { SlidingWindowRateLimiter } from '../auth/rateLimit';
+import { registerUserRateLimiter, SlidingWindowRateLimiter } from '../auth/rateLimit';
 import type { NotesRepository } from '../db/notesRepo';
 import { ConflictError, type AuthRepository } from '../db/types';
 import type { WorkspaceRepository } from '../db/workspaceRepo';
@@ -21,7 +21,7 @@ import type { ServerConfig } from '../env';
 import { generateDocxBufferFromNote, sanitizeDocxFilename } from '../export/docxGenerator';
 import { createRequireAuth } from '../middleware/auth';
 
-const generateRateLimiter = new SlidingWindowRateLimiter(60_000, 15);
+const generateRateLimiter = registerUserRateLimiter(new SlidingWindowRateLimiter(15, 60_000));
 
 export interface NotesRouterDeps {
   generateStudyNote?: GenerateStudyNoteFn;

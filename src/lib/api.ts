@@ -46,15 +46,23 @@ export async function apiRequest<T>(
   }
 
   if (!response.ok) {
-    if (
-      response.status === 401 &&
-      typeof window !== 'undefined' &&
-      !path.startsWith('/api/auth/login') &&
-      !path.startsWith('/api/auth/register') &&
-      !path.startsWith('/api/auth/recover') &&
-      !path.startsWith('/api/auth/session')
-    ) {
-      window.dispatchEvent(new CustomEvent('folionote:unauthorized'));
+    if (response.status === 401 && typeof window !== 'undefined') {
+      if (path.startsWith('/api/admin/')) {
+        if (
+          !path.startsWith('/api/admin/login') &&
+          !path.startsWith('/api/admin/bootstrap') &&
+          !path.startsWith('/api/admin/session')
+        ) {
+          window.dispatchEvent(new CustomEvent('folionote:admin-unauthorized'));
+        }
+      } else if (
+        !path.startsWith('/api/auth/login') &&
+        !path.startsWith('/api/auth/register') &&
+        !path.startsWith('/api/auth/recover') &&
+        !path.startsWith('/api/auth/session')
+      ) {
+        window.dispatchEvent(new CustomEvent('folionote:unauthorized'));
+      }
     }
 
     const message =

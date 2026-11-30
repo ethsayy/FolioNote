@@ -14,6 +14,7 @@ import type {
   TiptapDoc,
 } from '../../shared/schemas';
 import { classifySupabaseError } from './supabaseError';
+import { purgeSupabaseBucketPrefix } from './supabaseStorageCleanup';
 import { ConflictError } from './types';
 import { getServerConfig } from '../env';
 
@@ -116,6 +117,9 @@ export interface NotesRepository {
   }): Promise<NoteRecord | null>;
 
   readDocxBytes(note: NoteRecord): Promise<Buffer>;
+  purgeUserNotesData(userId: string): Promise<void>;
+  getTotalActiveNoteUsageCount(userId: string): Promise<number>;
+  resetUserNoteLimits(userId: string): Promise<{ releasedCount: number }>;
 }
 
 function normalizeGroupName(name: string): string {
@@ -817,6 +821,67 @@ export class LocalDevNotesRepository implements NotesRepository {
       throw new Error('DOCX file was not found in storage. Click Retry DOCX export.');
     }
     return fs.readFileSync(filePath);
+  }
+
+  async purgeUserNotesData(userId: string): Promise<void> {
+    await this.runSerialized(() => {
+      const bucketRoot = resolveConfinedPath(this.storageRootDir, 'note-exports');
+      const userNotes = this.data.notes.filter((n) => n.userId === userId);
+      for (const note of userNotes) {
+        if (note.docxStoragePath) {
+          try {
+            const abs = resolveConfinedPath(bucketRoot, note.docxStoragePath);
+            if (fs.existsSync(abs)) fs.unlinkSync(abs);
+          } catch {
+            // Ignore already removed file
+          }
+        }
+      }
+
+      const userExportDir = resolveConfinedPath(bucketRoot, userId);
+      if (fs.existsSync(userExportDir)) {
+        fs.rmSync(userExportDir, { recursive: true, force: true });
+      }
+
+      const prevNotes = this.data.notes.length;
+      const prevGroups = this.data.groups.length;
+      const prevUsage = this.data.generationUsage.length;
+
+      this.data.notes = this.data.notes.filter((n) => n.userId !== userId);
+      this.data.groups = this.data.groups.filter((g) => g.userId !== userId);
+      this.data.generationUsage = this.data.generationUsage.filter((u) => u.userId !== userId);
+
+      if (
+        this.data.notes.length !== prevNotes ||
+        this.data.groups.length !== prevGroups ||
+        this.data.generationUsage.length !== prevUsage
+      ) {
+        this.persist();
+      }
+    });
+  }
+
+  async getTotalActiveNoteUsageCount(userId: string): Promise<number> {
+    return this.data.generationUsage.filter(
+      (u) => u.userId === userId && (u.status === 'reserved' || u.status === 'succeeded')
+    ).length;
+  }
+
+  async resetUserNoteLimits(userId: string): Promise<{ releasedCount: number }> {
+    return this.runSerialized(() => {
+      let releasedCount = 0;
+      for (const entry of this.data.generationUsage) {
+        if (entry.userId === userId && (entry.status === 'reserved' || entry.status === 'succeeded')) {
+          entry.status = 'released';
+          entry.noteId = null;
+          releasedCount += 1;
+        }
+      }
+      if (releasedCount > 0) {
+        this.persist();
+      }
+      return { releasedCount };
+    });
   }
 }
 
@@ -1522,6 +1587,75 @@ export class SupabaseNotesRepository implements NotesRepository {
       throw new Error(`DOCX file not found in storage: ${error?.message ?? 'Missing'}`);
     }
     return Buffer.from(await data.arrayBuffer());
+  }
+
+  async purgeUserNotesData(userId: string): Promise<void> {
+    const { data: noteRows, error: selectErr } = await this.client
+      .from('notes')
+      .select('docx_storage_path')
+      .eq('user_id', userId);
+
+    if (selectErr) {
+      throw classifySupabaseError('Failed to list user notes for deletion', selectErr);
+    }
+
+    const docxPaths = (noteRows ?? [])
+      .map((r) => (r.docx_storage_path ? String(r.docx_storage_path) : ''))
+      .filter(Boolean);
+
+    await purgeSupabaseBucketPrefix(this.client, 'note-exports', userId, docxPaths);
+
+    const { error: delUsageErr } = await this.client
+      .from('generation_usage')
+      .delete()
+      .eq('user_id', userId);
+    if (delUsageErr) {
+      throw classifySupabaseError('Failed to delete generation usage records', delUsageErr);
+    }
+
+    const { error: delNotesErr } = await this.client
+      .from('notes')
+      .delete()
+      .eq('user_id', userId);
+    if (delNotesErr) {
+      throw classifySupabaseError('Failed to delete user notes', delNotesErr);
+    }
+
+    const { error: delGroupsErr } = await this.client
+      .from('groups')
+      .delete()
+      .eq('user_id', userId);
+    if (delGroupsErr) {
+      throw classifySupabaseError('Failed to delete user groups', delGroupsErr);
+    }
+  }
+
+  async getTotalActiveNoteUsageCount(userId: string): Promise<number> {
+    const { count, error } = await this.client
+      .from('generation_usage')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', userId)
+      .in('status', ['reserved', 'succeeded']);
+
+    if (error) {
+      throw classifySupabaseError('Failed to count active note usage', error);
+    }
+    return count ?? 0;
+  }
+
+  async resetUserNoteLimits(userId: string): Promise<{ releasedCount: number }> {
+    const { data, error } = await this.client
+      .from('generation_usage')
+      .update({ status: 'released', note_id: null })
+      .eq('user_id', userId)
+      .in('status', ['reserved', 'succeeded'])
+      .select('id');
+
+    if (error) {
+      throw classifySupabaseError('Failed to reset user note limits', error);
+    }
+
+    return { releasedCount: Array.isArray(data) ? data.length : 0 };
   }
 }
 

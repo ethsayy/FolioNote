@@ -1,5 +1,9 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import {
+  AccountCleanupIncompleteError,
+  executeAccountDeletion,
+} from '../auth/accountDeletion';
+import {
   generateRecoveryKey,
   generateSessionToken,
   hashPassword,
@@ -9,8 +13,17 @@ import {
   verifyPassword,
   verifyRecoveryKey,
 } from '../auth/crypto';
-import { SlidingWindowRateLimiter } from '../auth/rateLimit';
+import { issueAdminSession, verifyAdminPassword } from '../auth/adminAuth';
+import { registerUserRateLimiter, SlidingWindowRateLimiter } from '../auth/rateLimit';
+import {
+  getNotesRepository,
+  getQuizzesRepository,
+  getWorkspaceRepository,
+} from '../db';
+import type { NotesRepository } from '../db/notesRepo';
+import type { QuizzesRepository } from '../db/quizzesRepo';
 import { ConflictError, type AuthRepository } from '../db/types';
+import type { WorkspaceRepository } from '../db/workspaceRepo';
 import type { ServerConfig } from '../env';
 import {
   clearSessionCookie,
@@ -20,9 +33,11 @@ import {
   setSessionCookie,
 } from '../middleware/auth';
 import {
+  deleteAccountSchema,
   loginSchema,
   recoverPasswordSchema,
   registerSchema,
+  rotateRecoveryKeySchema,
   updateThemeSchema,
 } from '../../shared/schemas';
 
@@ -35,13 +50,27 @@ function getClientKey(req: Request, suffix: string): string {
   return `${ip}:${suffix}`;
 }
 
-export function createAuthRouter(repo: AuthRepository, config: ServerConfig): Router {
+export interface AuthRouterDeps {
+  workspaceRepo?: WorkspaceRepository;
+  notesRepo?: NotesRepository;
+  quizzesRepo?: QuizzesRepository;
+  deletionMaxAttempts?: number;
+  deletionRetryDelayMs?: number;
+}
+
+export function createAuthRouter(
+  repo: AuthRepository,
+  config: ServerConfig,
+  deps: AuthRouterDeps = {}
+): Router {
   const router = Router();
   const requireAuth = createRequireAuth(repo);
 
   const registerLimiter = new SlidingWindowRateLimiter(10, 15 * 60 * 1000);
   const loginLimiter = new SlidingWindowRateLimiter(15, 15 * 60 * 1000);
   const recoverLimiter = new SlidingWindowRateLimiter(8, 15 * 60 * 1000);
+  const rotateLimiter = registerUserRateLimiter(new SlidingWindowRateLimiter(5, 15 * 60 * 1000));
+  const deleteLimiter = registerUserRateLimiter(new SlidingWindowRateLimiter(5, 15 * 60 * 1000));
 
   const sessionExpiryIso = () =>
     new Date(Date.now() + config.sessionTtlDays * 24 * 60 * 60 * 1000).toISOString();
@@ -67,6 +96,13 @@ export function createAuthRouter(repo: AuthRepository, config: ServerConfig): Ro
       }
 
       const { username, password, theme } = parsed.data;
+      if (username === config.adminUsername) {
+        res.status(409).json({
+          error: 'Could not complete registration with that username. Please choose a different username.',
+        });
+        return;
+      }
+
       const passwordHash = await hashPassword(password);
       const recoveryKey = generateRecoveryKey();
       const recoveryKeyHash = await hashRecoveryKey(recoveryKey);
@@ -118,6 +154,27 @@ export function createAuthRouter(repo: AuthRepository, config: ServerConfig): Ro
       }
 
       const { username, password } = parsed.data;
+      if (username === config.adminUsername) {
+        const verified = await verifyAdminPassword(config, repo, username, password);
+        if (verified.needsSetup) {
+          res.status(409).json({
+            error: 'Admin password is not configured yet. Open /admin to initialize it first.',
+            needsSetup: true,
+          });
+          return;
+        }
+        if (!verified.valid) {
+          res.status(401).json({ error: 'Invalid username or password.' });
+          return;
+        }
+        await issueAdminSession(req, res, repo, config);
+        res.json({
+          isAdmin: true,
+          admin: { username: config.adminUsername },
+        });
+        return;
+      }
+
       const user = await repo.findUserByUsername(username);
       if (!user || user.deletionStatus !== 'active') {
         await simulatePasswordVerify(password);
@@ -261,6 +318,137 @@ export function createAuthRouter(repo: AuthRepository, config: ServerConfig): Ro
       next(error);
     }
   });
+
+  router.post(
+    '/auth/rotate-recovery-key',
+    requireAuth,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const userId = req.auth!.user.id;
+        const rate = rotateLimiter.check(getClientKey(req, `rotate-key:${userId}`));
+        if (!rate.allowed) {
+          res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+          res.status(429).json({
+            error: `Too many recovery key requests. Try again in ${rate.retryAfterSeconds} seconds.`,
+          });
+          return;
+        }
+
+        const parsed = rotateRecoveryKeySchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({
+            error: parsed.error.issues[0]?.message ?? 'Current password is required.',
+          });
+          return;
+        }
+
+        const user = await repo.findUserById(userId);
+        if (!user || user.deletionStatus !== 'active') {
+          clearSessionCookie(res, req, config.appUrl);
+          res.status(401).json({ error: 'Authentication required.' });
+          return;
+        }
+
+        const valid = await verifyPassword(parsed.data.password, user.passwordHash);
+        if (!valid) {
+          res.status(401).json({ error: 'Current password is incorrect.' });
+          return;
+        }
+
+        const newRecoveryKey = generateRecoveryKey();
+        const recoveryKeyHash = await hashRecoveryKey(newRecoveryKey);
+        await repo.updateRecoveryKeyHash({ userId: user.id, recoveryKeyHash });
+
+        res.json({
+          rotated: true,
+          newRecoveryKey,
+        });
+      } catch (error) {
+        next(error);
+      }
+    }
+  );
+
+  router.post(
+    '/auth/delete-account',
+    requireAuth,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const userId = req.auth!.user.id;
+        const rate = deleteLimiter.check(getClientKey(req, `delete-account:${userId}`));
+        if (!rate.allowed) {
+          res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+          res.status(429).json({
+            error: `Too many account deletion attempts. Try again in ${rate.retryAfterSeconds} seconds.`,
+          });
+          return;
+        }
+
+        const parsed = deleteAccountSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({
+            error:
+              parsed.error.issues[0]?.message ??
+              'Invalid account deletion confirmation details.',
+            fieldErrors: parsed.error.flatten().fieldErrors,
+          });
+          return;
+        }
+
+        const user = await repo.findUserById(userId);
+        if (!user || user.deletionStatus !== 'active') {
+          clearSessionCookie(res, req, config.appUrl);
+          res.status(401).json({ error: 'Authentication required.' });
+          return;
+        }
+
+        if (parsed.data.usernameConfirmation !== user.username) {
+          res.status(400).json({
+            error: 'Typed username does not match your account username.',
+          });
+          return;
+        }
+
+        const valid = await verifyPassword(parsed.data.password, user.passwordHash);
+        if (!valid) {
+          res.status(401).json({ error: 'Current password is incorrect.' });
+          return;
+        }
+
+        const workspaceRepo = deps.workspaceRepo ?? getWorkspaceRepository();
+        const notesRepo = deps.notesRepo ?? getNotesRepository();
+        const quizzesRepo = deps.quizzesRepo ?? getQuizzesRepository();
+
+        try {
+          await executeAccountDeletion({
+            userId: user.id,
+            authRepo: repo,
+            workspaceRepo,
+            notesRepo,
+            quizzesRepo,
+            maxAttempts: deps.deletionMaxAttempts,
+            retryDelayMs: deps.deletionRetryDelayMs,
+          });
+        } catch (err) {
+          if (err instanceof AccountCleanupIncompleteError) {
+            clearSessionCookie(res, req, config.appUrl);
+            res.status(503).json({
+              error: err.message,
+              sessionsRevoked: true,
+              cleanupIncomplete: true,
+            });
+            return;
+          }
+          throw err;
+        }
+
+        clearSessionCookie(res, req, config.appUrl);
+        res.json({ deleted: true });
+      } catch (error) {
+        next(error);
+      }
+    }
+  );
 
   router.patch('/profile/theme', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
     try {

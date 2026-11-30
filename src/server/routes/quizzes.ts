@@ -12,14 +12,14 @@ import {
   QuizInputError,
   type GenerateQuizFn,
 } from '../ai/quizGenerator';
-import { SlidingWindowRateLimiter } from '../auth/rateLimit';
+import { registerUserRateLimiter, SlidingWindowRateLimiter } from '../auth/rateLimit';
 import type { NotesRepository } from '../db/notesRepo';
 import type { QuizzesRepository } from '../db/quizzesRepo';
 import type { AuthRepository } from '../db/types';
 import type { ServerConfig } from '../env';
 import { createRequireAuth } from '../middleware/auth';
 
-const generateQuizRateLimiter = new SlidingWindowRateLimiter(12, 60_000);
+const generateQuizRateLimiter = registerUserRateLimiter(new SlidingWindowRateLimiter(12, 60_000));
 
 export interface QuizzesRouterDeps {
   generateQuiz?: GenerateQuizFn;
@@ -36,7 +36,7 @@ export function createQuizzesRouter(
   const router = Router();
   const requireAuth = createRequireAuth(authRepo);
   const generateQuiz = deps.generateQuiz ?? generateQuizWithGemini;
-  const rateLimiter = deps.rateLimiter ?? generateQuizRateLimiter;
+  const rateLimiter = registerUserRateLimiter(deps.rateLimiter ?? generateQuizRateLimiter);
 
   router.get('/quizzes', requireAuth, async (req, res, next) => {
     try {

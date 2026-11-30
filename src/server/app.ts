@@ -13,7 +13,8 @@ import type { AuthRepository } from './db/types';
 import type { WorkspaceRepository } from './db/workspaceRepo';
 import { getServerConfig, type ServerConfig } from './env';
 import { verifyCsrfOrigin } from './middleware/auth';
-import { createAuthRouter } from './routes/auth';
+import { createAdminRouter } from './routes/admin';
+import { createAuthRouter, type AuthRouterDeps } from './routes/auth';
 import { createFormattingRouter } from './routes/formatting';
 import { createNotesRouter, type NotesRouterDeps } from './routes/notes';
 import { createQuizzesRouter, type QuizzesRouterDeps } from './routes/quizzes';
@@ -21,6 +22,7 @@ import { createUploadsRouter } from './routes/uploads';
 
 export interface CreateAppOptions {
   repo?: AuthRepository;
+  authDeps?: AuthRouterDeps;
   workspaceRepo?: WorkspaceRepository;
   notesRepo?: NotesRepository;
   notesDeps?: NotesRouterDeps;
@@ -69,7 +71,15 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
-  app.use('/api', createAuthRouter(repo, config));
+  app.use(
+    '/api',
+    createAuthRouter(repo, config, {
+      workspaceRepo,
+      notesRepo,
+      quizzesRepo,
+      ...options.authDeps,
+    })
+  );
   app.use('/api', createUploadsRouter(repo, workspaceRepo));
   app.use('/api', createFormattingRouter(repo, workspaceRepo));
   app.use('/api', createNotesRouter(repo, workspaceRepo, notesRepo, config, options.notesDeps));
@@ -77,6 +87,7 @@ export function createApp(options: CreateAppOptions = {}) {
     '/api',
     createQuizzesRouter(repo, notesRepo, quizzesRepo, config, options.quizzesDeps)
   );
+  app.use('/api', createAdminRouter(repo, notesRepo, quizzesRepo, config));
 
   // Explicit 404 for unknown API paths so SPA fallback never masks API errors
   app.use('/api', (_req: Request, res: Response) => {

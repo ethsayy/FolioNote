@@ -11,6 +11,7 @@ import type {
 } from '../../shared/schemas';
 import { getServerConfig } from '../env';
 import { createPendingBuiltinProfileJson } from '../formatting/builtinReferences';
+import { purgeSupabaseBucketPrefix } from './supabaseStorageCleanup';
 
 export interface StoredUploadRecord {
   id: string;
@@ -92,6 +93,7 @@ export interface WorkspaceRepository {
   }): Promise<FormattingProfileRecord | null>;
 
   deleteCustomFormattingProfile(profileId: string, userId: string): Promise<boolean>;
+  purgeUserWorkspaceData(userId: string): Promise<void>;
 }
 
 const LOCAL_UPLOAD_SIGNING_SECRET = crypto.randomBytes(32);
@@ -590,6 +592,44 @@ export class LocalDevWorkspaceRepository implements WorkspaceRepository {
     this.data.formattingProfiles.splice(idx, 1);
     this.persist();
     return true;
+  }
+
+  async purgeUserWorkspaceData(userId: string): Promise<void> {
+    const userUploads = this.data.uploads.filter((u) => u.userId === userId);
+    for (const upload of userUploads) {
+      this.removeLocalStorageObject(upload.bucket, upload.storagePath);
+    }
+
+    const userFormattingFiles = this.data.formattingFiles.filter((f) => f.userId === userId);
+    for (const file of userFormattingFiles) {
+      this.removeLocalStorageObject('formatting-references', file.storagePath);
+    }
+
+    for (const bucket of ['source-uploads', 'formatting-references'] as const) {
+      const bucketRoot = resolveConfinedPath(this.storageRootDir, bucket);
+      const userDir = resolveConfinedPath(bucketRoot, userId);
+      if (fs.existsSync(userDir)) {
+        fs.rmSync(userDir, { recursive: true, force: true });
+      }
+    }
+
+    const prevUploads = this.data.uploads.length;
+    const prevFiles = this.data.formattingFiles.length;
+    const prevProfiles = this.data.formattingProfiles.length;
+
+    this.data.uploads = this.data.uploads.filter((u) => u.userId !== userId);
+    this.data.formattingFiles = this.data.formattingFiles.filter((f) => f.userId !== userId);
+    this.data.formattingProfiles = this.data.formattingProfiles.filter(
+      (p) => p.isBuiltin || p.userId !== userId
+    );
+
+    if (
+      this.data.uploads.length !== prevUploads ||
+      this.data.formattingFiles.length !== prevFiles ||
+      this.data.formattingProfiles.length !== prevProfiles
+    ) {
+      this.persist();
+    }
   }
 }
 
@@ -1123,6 +1163,61 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
       throw new Error(`Failed to delete formatting profile: ${error.message}`);
     }
     return true;
+  }
+
+  async purgeUserWorkspaceData(userId: string): Promise<void> {
+    const [{ data: uploadRows, error: uploadSelectErr }, { data: fileRows, error: fileSelectErr }] =
+      await Promise.all([
+        this.client.from('uploads').select('storage_path').eq('user_id', userId),
+        this.client.from('formatting_files').select('storage_path').eq('user_id', userId),
+      ]);
+
+    if (uploadSelectErr) {
+      throw new Error(`Failed to list user uploads for deletion: ${uploadSelectErr.message}`);
+    }
+    if (fileSelectErr) {
+      throw new Error(`Failed to list user formatting files for deletion: ${fileSelectErr.message}`);
+    }
+
+    const uploadPaths = (uploadRows ?? [])
+      .map((r) => (r.storage_path ? String(r.storage_path) : ''))
+      .filter(Boolean);
+    const formattingPaths = (fileRows ?? [])
+      .map((r) => (r.storage_path ? String(r.storage_path) : ''))
+      .filter(Boolean);
+
+    await purgeSupabaseBucketPrefix(this.client, 'source-uploads', userId, uploadPaths);
+    await purgeSupabaseBucketPrefix(
+      this.client,
+      'formatting-references',
+      userId,
+      formattingPaths
+    );
+
+    const { error: delFilesErr } = await this.client
+      .from('formatting_files')
+      .delete()
+      .eq('user_id', userId);
+    if (delFilesErr) {
+      throw new Error(`Failed to delete formatting file rows: ${delFilesErr.message}`);
+    }
+
+    const { error: delProfilesErr } = await this.client
+      .from('formatting_profiles')
+      .delete()
+      .eq('user_id', userId)
+      .eq('is_builtin', false);
+    if (delProfilesErr) {
+      throw new Error(`Failed to delete custom formatting profiles: ${delProfilesErr.message}`);
+    }
+
+    const { error: delUploadsErr } = await this.client
+      .from('uploads')
+      .delete()
+      .eq('user_id', userId);
+    if (delUploadsErr) {
+      throw new Error(`Failed to delete upload metadata: ${delUploadsErr.message}`);
+    }
   }
 }
 

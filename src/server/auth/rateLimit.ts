@@ -48,6 +48,18 @@ export class SlidingWindowRateLimiter {
     this.buckets.delete(key);
   }
 
+  resetByUserId(userId: string): number {
+    const suffix = `:${userId}`;
+    let cleared = 0;
+    for (const key of Array.from(this.buckets.keys())) {
+      if (key === userId || key.endsWith(suffix)) {
+        this.buckets.delete(key);
+        cleared += 1;
+      }
+    }
+    return cleared;
+  }
+
   private prune(nowMs: number): void {
     const cutoff = nowMs - this.windowMs;
     for (const [key, timestamps] of this.buckets.entries()) {
@@ -59,4 +71,19 @@ export class SlidingWindowRateLimiter {
       }
     }
   }
+}
+
+const registeredUserLimiters = new Set<SlidingWindowRateLimiter>();
+
+export function registerUserRateLimiter(limiter: SlidingWindowRateLimiter): SlidingWindowRateLimiter {
+  registeredUserLimiters.add(limiter);
+  return limiter;
+}
+
+export function resetAllRateLimitsForUser(userId: string): number {
+  let cleared = 0;
+  for (const limiter of registeredUserLimiters) {
+    cleared += limiter.resetByUserId(userId);
+  }
+  return cleared;
 }

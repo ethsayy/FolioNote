@@ -10,15 +10,15 @@ import {
 } from '../../shared/schemas';
 import { analyzeFormattingStyleWithGemini } from '../ai/formattingAnalyzer';
 import { GeminiConfigurationError, GeminiUpstreamError } from '../ai/geminiClient';
-import { SlidingWindowRateLimiter } from '../auth/rateLimit';
+import { registerUserRateLimiter, SlidingWindowRateLimiter } from '../auth/rateLimit';
 import type { AuthRepository } from '../db/types';
 import type { StoredUploadRecord, WorkspaceRepository } from '../db/workspaceRepo';
 import { runBuiltinReferenceImport } from '../formatting/builtinReferences';
 import { createRequireAuth } from '../middleware/auth';
 import { parseDocumentBuffer } from '../parsers/documentParser';
 
-const builtinImportLimiter = new SlidingWindowRateLimiter(60_000, 6);
-const analyzeLimiter = new SlidingWindowRateLimiter(60_000, 12);
+const builtinImportLimiter = registerUserRateLimiter(new SlidingWindowRateLimiter(6, 60_000));
+const analyzeLimiter = registerUserRateLimiter(new SlidingWindowRateLimiter(12, 60_000));
 
 async function loadAndVerifyFormattingUploads(
   workspaceRepo: WorkspaceRepository,

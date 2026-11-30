@@ -14,9 +14,13 @@ import {
   verifyPassword,
   verifyRecoveryKey,
 } from './crypto';
+import { executeAccountDeletion } from './accountDeletion';
 import { SlidingWindowRateLimiter } from './rateLimit';
 import { loadServerConfig, normalizeSupabaseUrl } from '../env';
 import { LocalDevAuthRepository } from '../db/localDevRepo';
+import { LocalDevNotesRepository } from '../db/notesRepo';
+import { LocalDevQuizzesRepository } from '../db/quizzesRepo';
+import { LocalDevWorkspaceRepository } from '../db/workspaceRepo';
 import { classifySupabaseError, DatabaseConfigurationError } from '../db/supabaseError';
 import { createApp } from '../app';
 import { registerSchema, usernameSchema } from '../../shared/schemas';
@@ -356,6 +360,533 @@ test('session cookie sets Secure; SameSite=None; Partitioned for HTTPS Origin be
     const localCookie = localHttpRes.headers.get('set-cookie') ?? '';
     assert.match(localCookie, /SameSite=Lax/);
     assert.doesNotMatch(localCookie, /SameSite=None/);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/auth/rotate-recovery-key validates current password and invalidates previous recovery key', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-rotate-key-test-'));
+  const repo = new LocalDevAuthRepository(path.join(tempDir, 'auth.json'));
+  const workspaceRepo = new LocalDevWorkspaceRepository(path.join(tempDir, 'workspace'));
+  const notesRepo = new LocalDevNotesRepository(path.join(tempDir, 'notes'));
+  const quizzesRepo = new LocalDevQuizzesRepository(path.join(tempDir, 'quizzes'));
+  const config = loadServerConfig({
+    NODE_ENV: 'test',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+  });
+  const app = createApp({ repo, workspaceRepo, notesRepo, quizzesRepo, config });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'rotate_student',
+        password: 'Password1!',
+        confirmPassword: 'Password1!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const cookiePair = (regRes.headers.get('set-cookie') ?? '').split(';')[0];
+    const regBody = (await regRes.json()) as { recoveryKey: string };
+
+    // Wrong current password rejected
+    const badRotate = await fetch(`${baseUrl}/api/auth/rotate-recovery-key`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookiePair,
+      },
+      body: JSON.stringify({ password: 'WrongPassword1!' }),
+    });
+    assert.equal(badRotate.status, 401);
+
+    // Valid password rotates key
+    const okRotate = await fetch(`${baseUrl}/api/auth/rotate-recovery-key`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookiePair,
+      },
+      body: JSON.stringify({ password: 'Password1!' }),
+    });
+    assert.equal(okRotate.status, 200);
+    const rotateBody = (await okRotate.json()) as { rotated: boolean; newRecoveryKey: string };
+    assert.equal(rotateBody.rotated, true);
+    assert.match(rotateBody.newRecoveryKey, /^FN-/);
+    assert.notEqual(rotateBody.newRecoveryKey, regBody.recoveryKey);
+
+    // Previous recovery key is now invalid
+    const oldRecover = await fetch(`${baseUrl}/api/auth/recover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'rotate_student',
+        recoveryKey: regBody.recoveryKey,
+        newPassword: 'Password2!',
+        confirmNewPassword: 'Password2!',
+      }),
+    });
+    assert.equal(oldRecover.status, 401);
+
+    // Newly rotated recovery key works
+    const newRecover = await fetch(`${baseUrl}/api/auth/recover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'rotate_student',
+        recoveryKey: rotateBody.newRecoveryKey,
+        newPassword: 'Password2!',
+        confirmNewPassword: 'Password2!',
+      }),
+    });
+    assert.equal(newRecover.status, 200);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/auth/delete-account cascades deletion across all repos & buckets, isolates User B, revokes all sessions, and releases username', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-delete-cascade-test-'));
+  const workspaceDir = path.join(tempDir, 'workspace');
+  const notesDir = path.join(tempDir, 'notes');
+  const quizzesDir = path.join(tempDir, 'quizzes');
+
+  const repo = new LocalDevAuthRepository(path.join(tempDir, 'auth.json'));
+  const workspaceRepo = new LocalDevWorkspaceRepository(workspaceDir);
+  const notesRepo = new LocalDevNotesRepository(notesDir);
+  const quizzesRepo = new LocalDevQuizzesRepository(quizzesDir);
+  const config = loadServerConfig({
+    NODE_ENV: 'test',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+  });
+  const app = createApp({
+    repo,
+    workspaceRepo,
+    notesRepo,
+    quizzesRepo,
+    config,
+    authDeps: { deletionRetryDelayMs: 0 },
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const seedUserData = async (userId: string, label: string) => {
+    const srcIntent = await workspaceRepo.createUploadIntent({
+      userId,
+      purpose: 'source_material',
+      originalName: `${label}-lecture.txt`,
+      mimeType: 'text/plain',
+      sizeBytes: 12,
+      extension: 'txt',
+    });
+    const srcToken = new URL(srcIntent.target.uploadUrl, 'http://localhost').searchParams.get('token')!;
+    await workspaceRepo.saveLocalUploadBytes!({
+      uploadId: srcIntent.record.id,
+      userId,
+      token: srcToken,
+      bytes: Buffer.from(`source ${label}`),
+    });
+
+    const fmtIntent = await workspaceRepo.createUploadIntent({
+      userId,
+      purpose: 'formatting_reference',
+      originalName: `${label}-ref.txt`,
+      mimeType: 'text/plain',
+      sizeBytes: 9,
+      extension: 'txt',
+    });
+    const fmtToken = new URL(fmtIntent.target.uploadUrl, 'http://localhost').searchParams.get('token')!;
+    await workspaceRepo.saveLocalUploadBytes!({
+      uploadId: fmtIntent.record.id,
+      userId,
+      token: fmtToken,
+      bytes: Buffer.from(`ref ${label}`),
+    });
+
+    const profile = await workspaceRepo.createCustomFormattingProfile({
+      userId,
+      name: `${label} Custom Style`,
+      profileJson: {
+        name: `${label} Custom Style`,
+        headingHierarchy: ['H1', 'H2'],
+        organization: 'Topic outlines',
+        definitions: 'Bold terms',
+        lists: ['Bullets'],
+        examples: true,
+        tables: 'Compact tables',
+        summarySection: true,
+        tone: 'Clear academic',
+        formattingRules: ['Keep concise bullets'],
+      },
+      uploads: [fmtIntent.record],
+    });
+
+    const { group } = await notesRepo.createOrGetGroup(userId, `${label} Biology`);
+    const note = await notesRepo.createNote({
+      userId,
+      groupId: group.id,
+      title: `${label} Cell Biology`,
+      subject: 'Biology',
+      editorJson: {
+        type: 'doc',
+        content: [{ type: 'paragraph', content: [{ type: 'text', text: `${label} cells` }] }],
+      },
+      studyNoteJson: {
+        version: 1,
+        title: `${label} Cell Biology`,
+        sections: [
+          {
+            heading: 'Overview',
+            level: 1,
+            blocks: [{ type: 'paragraph', text: `${label} cells` }],
+          },
+        ],
+      },
+      sourceRefs: [{ fileName: `${label}-lecture.txt` }],
+      formattingProfileId: profile.id,
+      formattingProfileName: profile.name,
+      translatedToEnglish: false,
+    });
+    await notesRepo.saveDocxExport({
+      noteId: note.id,
+      userId,
+      revision: 1,
+      buffer: Buffer.from(`PK-fake-docx-${label}`),
+    });
+
+    const quiz = await quizzesRepo.createQuiz({
+      userId,
+      title: `${label} Quiz`,
+      questionCount: 5,
+      questionTypes: ['multiple_choice'],
+      questions: [],
+      sourceNoteIds: [note.id],
+      sourceNoteTitles: [note.title],
+    });
+    await quizzesRepo.createQuizAttempt({
+      quizId: quiz.id,
+      userId,
+      score: 100,
+      payload: { answers: [], earnedPoints: 5, maxPoints: 5, results: [] },
+    });
+
+    return { group, note, profile, quiz };
+  };
+
+  try {
+    // Register User A and User B
+    const regARes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'user_alpha',
+        password: 'AlphaPassword1!',
+        confirmPassword: 'AlphaPassword1!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(regARes.status, 201);
+    const cookieA1 = (regARes.headers.get('set-cookie') ?? '').split(';')[0];
+    const userA = ((await regARes.json()) as { user: { id: string; username: string } }).user;
+
+    // Create a second session for User A
+    const loginA2Res = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({ username: 'user_alpha', password: 'AlphaPassword1!' }),
+    });
+    assert.equal(loginA2Res.status, 200);
+    const cookieA2 = (loginA2Res.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const regBRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'user_beta',
+        password: 'BetaPassword1!',
+        confirmPassword: 'BetaPassword1!',
+        theme: 'dark',
+      }),
+    });
+    assert.equal(regBRes.status, 201);
+    const cookieB = (regBRes.headers.get('set-cookie') ?? '').split(';')[0];
+    const userB = ((await regBRes.json()) as { user: { id: string; username: string } }).user;
+
+    const seededA = await seedUserData(userA.id, 'Alpha');
+    const seededB = await seedUserData(userB.id, 'Beta');
+
+    // Validation checks: wrong password -> 401
+    const wrongPassRes = await fetch(`${baseUrl}/api/auth/delete-account`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA1,
+      },
+      body: JSON.stringify({
+        password: 'WrongPassword1!',
+        usernameConfirmation: 'user_alpha',
+        confirmPermanentDeletion: true,
+      }),
+    });
+    assert.equal(wrongPassRes.status, 401);
+
+    // Mismatched username -> 400
+    const wrongUserRes = await fetch(`${baseUrl}/api/auth/delete-account`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA1,
+      },
+      body: JSON.stringify({
+        password: 'AlphaPassword1!',
+        usernameConfirmation: 'user_beta',
+        confirmPermanentDeletion: true,
+      }),
+    });
+    assert.equal(wrongUserRes.status, 400);
+
+    // Missing permanent confirmation checkbox -> 400
+    const missingCheckboxRes = await fetch(`${baseUrl}/api/auth/delete-account`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA1,
+      },
+      body: JSON.stringify({
+        password: 'AlphaPassword1!',
+        usernameConfirmation: 'user_alpha',
+        confirmPermanentDeletion: false,
+      }),
+    });
+    assert.equal(missingCheckboxRes.status, 400);
+
+    // Confirm User A files genuinely exist on disk before deletion
+    assert.equal(
+      fs.existsSync(path.join(workspaceDir, 'storage', 'source-uploads', userA.id)),
+      true
+    );
+    assert.equal(
+      fs.existsSync(path.join(notesDir, 'storage', 'note-exports', userA.id)),
+      true
+    );
+
+    // Valid deletion (case-insensitive username confirmation)
+    const deleteRes = await fetch(`${baseUrl}/api/auth/delete-account`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA1,
+      },
+      body: JSON.stringify({
+        password: 'AlphaPassword1!',
+        usernameConfirmation: '  USER_ALPHA ',
+        confirmPermanentDeletion: true,
+      }),
+    });
+    assert.equal(deleteRes.status, 200);
+    const deleteBody = (await deleteRes.json()) as { deleted: boolean };
+    assert.equal(deleteBody.deleted, true);
+
+    // Both of User A's sessions must be revoked
+    const checkA1 = await fetch(`${baseUrl}/api/auth/me`, { headers: { Cookie: cookieA1 } });
+    const checkA2 = await fetch(`${baseUrl}/api/auth/me`, { headers: { Cookie: cookieA2 } });
+    assert.equal(checkA1.status, 401);
+    assert.equal(checkA2.status, 401);
+
+    // User A DB records & storage directories completely removed
+    assert.equal(await repo.findUserById(userA.id), null);
+    assert.equal(await repo.getProfile(userA.id), null);
+    assert.equal((await workspaceRepo.listUserFormattingProfiles(userA.id)).length, 0);
+    assert.equal((await notesRepo.listGroups(userA.id)).length, 0);
+    assert.equal((await notesRepo.listNotesForUser(userA.id)).length, 0);
+    assert.equal((await quizzesRepo.listQuizzesForUser(userA.id)).length, 0);
+    assert.equal(
+      fs.existsSync(path.join(workspaceDir, 'storage', 'source-uploads', userA.id)),
+      false
+    );
+    assert.equal(
+      fs.existsSync(path.join(workspaceDir, 'storage', 'formatting-references', userA.id)),
+      false
+    );
+    assert.equal(
+      fs.existsSync(path.join(notesDir, 'storage', 'note-exports', userA.id)),
+      false
+    );
+
+    // User B remains completely untouched (two-user isolation)
+    const checkB = await fetch(`${baseUrl}/api/auth/me`, { headers: { Cookie: cookieB } });
+    assert.equal(checkB.status, 200);
+    assert.ok(await notesRepo.getNoteByIdForUser(seededB.note.id, userB.id));
+    assert.ok(await workspaceRepo.getFormattingProfileByIdForUser(seededB.profile.id, userB.id));
+    assert.ok(await quizzesRepo.getQuizByIdForUser(seededB.quiz.id, userB.id));
+    assert.equal(
+      fs.existsSync(path.join(workspaceDir, 'storage', 'source-uploads', userB.id)),
+      true
+    );
+    assert.equal(
+      fs.existsSync(path.join(notesDir, 'storage', 'note-exports', userB.id)),
+      true
+    );
+
+    // Deleted username is now released and available for fresh registration
+    const reRegRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'user_alpha',
+        password: 'FreshPassword1!',
+        confirmPassword: 'FreshPassword1!',
+        theme: 'dark',
+      }),
+    });
+    assert.equal(reRegRes.status, 201);
+    const freshUserA = ((await reRegRes.json()) as { user: { id: string } }).user;
+    assert.notEqual(freshUserA.id, userA.id);
+    assert.equal(await notesRepo.getNoteByIdForUser(seededA.note.id, freshUserA.id), null);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('account deletion retries transient failures and withholds username release until full cleanup succeeds', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-delete-retry-test-'));
+  const repo = new LocalDevAuthRepository(path.join(tempDir, 'auth.json'));
+  const workspaceRepo = new LocalDevWorkspaceRepository(path.join(tempDir, 'workspace'));
+  const notesRepo = new LocalDevNotesRepository(path.join(tempDir, 'notes'));
+  const quizzesRepo = new LocalDevQuizzesRepository(path.join(tempDir, 'quizzes'));
+  const config = loadServerConfig({
+    NODE_ENV: 'test',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+  });
+
+  // Simulate persistent failure for the first 3 attempts (1 full HTTP deletion call), then recover
+  let remainingFailures = 3;
+  const originalPurgeNotes = notesRepo.purgeUserNotesData.bind(notesRepo);
+  notesRepo.purgeUserNotesData = async (userId: string) => {
+    if (remainingFailures > 0) {
+      remainingFailures -= 1;
+      throw new Error('Simulated transient storage outage');
+    }
+    return originalPurgeNotes(userId);
+  };
+
+  const app = createApp({
+    repo,
+    workspaceRepo,
+    notesRepo,
+    quizzesRepo,
+    config,
+    authDeps: { deletionMaxAttempts: 3, deletionRetryDelayMs: 0 },
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'retry_student',
+        password: 'RetryPassword1!',
+        confirmPassword: 'RetryPassword1!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const cookiePair = (regRes.headers.get('set-cookie') ?? '').split(';')[0];
+    const userId = ((await regRes.json()) as { user: { id: string } }).user.id;
+
+    // Fails all 3 attempts -> returns 503 cleanupIncomplete
+    const failedDeleteRes = await fetch(`${baseUrl}/api/auth/delete-account`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookiePair,
+      },
+      body: JSON.stringify({
+        password: 'RetryPassword1!',
+        usernameConfirmation: 'retry_student',
+        confirmPermanentDeletion: true,
+      }),
+    });
+    assert.equal(failedDeleteRes.status, 503);
+    const failBody = (await failedDeleteRes.json()) as {
+      cleanupIncomplete: boolean;
+      sessionsRevoked: boolean;
+    };
+    assert.equal(failBody.cleanupIncomplete, true);
+    assert.equal(failBody.sessionsRevoked, true);
+
+    // Session is revoked immediately and login is blocked while pending_deletion
+    const meRes = await fetch(`${baseUrl}/api/auth/me`, { headers: { Cookie: cookiePair } });
+    assert.equal(meRes.status, 401);
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({ username: 'retry_student', password: 'RetryPassword1!' }),
+    });
+    assert.equal(loginRes.status, 401);
+
+    // Username MUST NOT be released prematurely while cleanup is incomplete
+    const stored = await repo.findUserById(userId);
+    assert.equal(stored?.deletionStatus, 'pending_deletion');
+    const prematureReReg = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'retry_student',
+        password: 'NewPassword1!',
+        confirmPassword: 'NewPassword1!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(prematureReReg.status, 409);
+
+    // Retrying cleanup once storage recovers completes deletion and releases username
+    await executeAccountDeletion({
+      userId,
+      authRepo: repo,
+      workspaceRepo,
+      notesRepo,
+      quizzesRepo,
+      maxAttempts: 2,
+      retryDelayMs: 0,
+    });
+    assert.equal(await repo.findUserById(userId), null);
+
+    const postCleanupReReg = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'retry_student',
+        password: 'NewPassword1!',
+        confirmPassword: 'NewPassword1!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(postCleanupReReg.status, 201);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(tempDir, { recursive: true, force: true });

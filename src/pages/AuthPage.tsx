@@ -40,8 +40,8 @@ export function AuthPage({ mode }: AuthPageProps) {
 
     try {
       if (mode === 'login') {
-        await login({ username, password });
-        navigate('/', { replace: true });
+        const role = await login({ username, password });
+        navigate(role === 'admin' ? '/admin' : '/', { replace: true });
       } else if (mode === 'register') {
         await register({ username, password, confirmPassword });
       } else {
@@ -321,12 +321,21 @@ export function AuthPage({ mode }: AuthPageProps) {
                 </button>
               )}
 
-              <Link
-                to="/privacy"
-                className="font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
-              >
-                Privacy &amp; AI notice
-              </Link>
+              <div className="flex items-center gap-3">
+                <Link
+                  to="/admin"
+                  className="font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
+                >
+                  Admin
+                </Link>
+                <span aria-hidden="true">·</span>
+                <Link
+                  to="/privacy"
+                  className="font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
+                >
+                  Privacy &amp; AI notice
+                </Link>
+              </div>
             </div>
           </div>
         </section>

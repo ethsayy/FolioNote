@@ -1,9 +1,12 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { PublicUser, ThemeMode, UserProfile } from '../../shared/schemas';
-import { classifySupabaseError } from './supabaseError';
+import { classifySupabaseError, DatabaseConfigurationError } from './supabaseError';
 import {
   ConflictError,
+  type AdminListedUser,
   type AuthRepository,
+  type StoredAdminCredential,
+  type StoredAdminSession,
   type StoredSession,
   type StoredUser,
 } from './types';
@@ -115,6 +118,31 @@ export class SupabaseAuthRepository implements AuthRepository {
       deletionStatus: data.deletion_status as StoredUser['deletionStatus'],
       createdAt: data.created_at,
     };
+  }
+
+  async listUsersForAdmin(search?: string): Promise<AdminListedUser[]> {
+    let query = this.client
+      .from('users')
+      .select('id, username, deletion_status, created_at')
+      .order('created_at', { ascending: false })
+      .limit(200);
+
+    const trimmed = search?.trim().toLowerCase() ?? '';
+    if (trimmed) {
+      query = query.ilike('username', `%${trimmed}%`);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      throw classifySupabaseError('Failed to list users for admin', error);
+    }
+
+    return (data ?? []).map((row) => ({
+      id: String(row.id),
+      username: String(row.username),
+      deletionStatus: row.deletion_status as AdminListedUser['deletionStatus'],
+      createdAt: String(row.created_at),
+    }));
   }
 
   async getProfile(userId: string): Promise<UserProfile | null> {
@@ -267,6 +295,263 @@ export class SupabaseAuthRepository implements AuthRepository {
 
     if (error) {
       throw classifySupabaseError('Failed to rotate credentials', error);
+    }
+  }
+
+  async updateRecoveryKeyHash(input: {
+    userId: string;
+    recoveryKeyHash: string;
+  }): Promise<void> {
+    const { error } = await this.client
+      .from('users')
+      .update({ recovery_key_hash: input.recoveryKeyHash })
+      .eq('id', input.userId);
+
+    if (error) {
+      throw classifySupabaseError('Failed to rotate recovery key', error);
+    }
+  }
+
+  async markUserPendingDeletion(userId: string): Promise<void> {
+    const { error } = await this.client
+      .from('users')
+      .update({ deletion_status: 'pending_deletion' })
+      .eq('id', userId);
+
+    if (error) {
+      throw classifySupabaseError('Failed to mark account for deletion', error);
+    }
+  }
+
+  async purgeUserAuthData(userId: string): Promise<void> {
+    const { error: sessionsErr } = await this.client
+      .from('sessions')
+      .delete()
+      .eq('user_id', userId);
+    if (sessionsErr) {
+      throw classifySupabaseError('Failed to delete user sessions', sessionsErr);
+    }
+
+    const { error: profilesErr } = await this.client
+      .from('profiles')
+      .delete()
+      .eq('user_id', userId);
+    if (profilesErr) {
+      throw classifySupabaseError('Failed to delete user profile', profilesErr);
+    }
+  }
+
+  async finalizeUserDeletion(userId: string): Promise<void> {
+    // Defense-in-depth: confirm zero owned child rows remain before releasing the username
+    const tablesToVerify = [
+      'quiz_attempts',
+      'quiz_usage',
+      'quizzes',
+      'generation_usage',
+      'notes',
+      'groups',
+      'formatting_files',
+      'formatting_profiles',
+      'uploads',
+      'profiles',
+      'sessions',
+    ] as const;
+
+    for (const table of tablesToVerify) {
+      const { count, error } = await this.client
+        .from(table)
+        .select('*', { count: 'exact', head: true })
+        .eq('user_id', userId);
+
+      if (error) {
+        if (table === 'quiz_usage' && (error.code === '42P01' || error.code === 'PGRST205')) {
+          continue;
+        }
+        throw classifySupabaseError(`Failed to verify cleanup for ${table}`, error);
+      }
+      if ((count ?? 0) > 0) {
+        throw new Error(`Owned rows still remain in ${table}; username not released.`);
+      }
+    }
+
+    const { error: delUserErr } = await this.client
+      .from('users')
+      .delete()
+      .eq('id', userId)
+      .eq('deletion_status', 'pending_deletion');
+
+    if (delUserErr) {
+      throw classifySupabaseError('Failed to finalize account deletion', delUserErr);
+    }
+  }
+
+  private isMissingAdminMigration(err: { code?: string; message?: string } | null | undefined): boolean {
+    if (!err) return false;
+    return (
+      err.code === '42P01' ||
+      err.code === 'PGRST205' ||
+      /admin_credentials|admin_sessions/i.test(err.message ?? '')
+    );
+  }
+
+  private missingAdminMigrationError(): DatabaseConfigurationError {
+    return new DatabaseConfigurationError(
+      'Admin tables are missing in Supabase. Run supabase/migrations/0005_admin_and_limits.sql in your Supabase SQL Editor.',
+      503
+    );
+  }
+
+  async getAdminCredential(username: string): Promise<StoredAdminCredential | null> {
+    const { data, error } = await this.client
+      .from('admin_credentials')
+      .select('username, password_hash, created_at, updated_at')
+      .eq('username', username)
+      .maybeSingle();
+
+    if (error) {
+      if (this.isMissingAdminMigration(error)) {
+        return null;
+      }
+      throw classifySupabaseError('Failed to read admin credentials', error);
+    }
+    if (!data) return null;
+
+    return {
+      username: String(data.username),
+      passwordHash: String(data.password_hash),
+      createdAt: String(data.created_at),
+      updatedAt: String(data.updated_at),
+    };
+  }
+
+  async bootstrapAdminCredential(input: {
+    username: string;
+    passwordHash: string;
+  }): Promise<boolean> {
+    const { error } = await this.client.from('admin_credentials').insert({
+      username: input.username,
+      password_hash: input.passwordHash,
+    });
+
+    if (error) {
+      if (error.code === '23505') {
+        return false;
+      }
+      if (this.isMissingAdminMigration(error)) {
+        throw this.missingAdminMigrationError();
+      }
+      throw classifySupabaseError('Failed to initialize admin account', error);
+    }
+
+    return true;
+  }
+
+  async updateAdminPasswordHash(input: {
+    username: string;
+    passwordHash: string;
+  }): Promise<void> {
+    const { error } = await this.client.from('admin_credentials').upsert(
+      {
+        username: input.username,
+        password_hash: input.passwordHash,
+      },
+      { onConflict: 'username' }
+    );
+
+    if (error) {
+      if (this.isMissingAdminMigration(error)) {
+        throw this.missingAdminMigrationError();
+      }
+      throw classifySupabaseError('Failed to update admin password', error);
+    }
+  }
+
+  async createAdminSession(input: {
+    username: string;
+    tokenHash: string;
+    expiresAt: string;
+  }): Promise<StoredAdminSession> {
+    const { data, error } = await this.client
+      .from('admin_sessions')
+      .insert({
+        username: input.username,
+        token_hash: input.tokenHash,
+        expires_at: input.expiresAt,
+      })
+      .select('id, username, token_hash, expires_at, created_at, last_seen_at')
+      .single();
+
+    if (error) {
+      if (this.isMissingAdminMigration(error)) {
+        throw this.missingAdminMigrationError();
+      }
+      throw classifySupabaseError('Failed to create admin session', error);
+    }
+
+    return {
+      id: String(data.id),
+      username: String(data.username),
+      tokenHash: String(data.token_hash),
+      expiresAt: String(data.expires_at),
+      createdAt: String(data.created_at),
+      lastSeenAt: String(data.last_seen_at),
+    };
+  }
+
+  async findActiveAdminSession(tokenHash: string): Promise<StoredAdminSession | null> {
+    const nowIso = new Date().toISOString();
+    const { data, error } = await this.client
+      .from('admin_sessions')
+      .select('id, username, token_hash, expires_at, created_at, last_seen_at')
+      .eq('token_hash', tokenHash)
+      .gt('expires_at', nowIso)
+      .maybeSingle();
+
+    if (error) {
+      if (this.isMissingAdminMigration(error)) {
+        return null;
+      }
+      throw classifySupabaseError('Failed to validate admin session', error);
+    }
+    if (!data) return null;
+
+    return {
+      id: String(data.id),
+      username: String(data.username),
+      tokenHash: String(data.token_hash),
+      expiresAt: String(data.expires_at),
+      createdAt: String(data.created_at),
+      lastSeenAt: String(data.last_seen_at),
+    };
+  }
+
+  async touchAdminSession(sessionId: string): Promise<void> {
+    await this.client
+      .from('admin_sessions')
+      .update({ last_seen_at: new Date().toISOString() })
+      .eq('id', sessionId);
+  }
+
+  async revokeAdminSessionByTokenHash(tokenHash: string): Promise<void> {
+    const { error } = await this.client
+      .from('admin_sessions')
+      .delete()
+      .eq('token_hash', tokenHash);
+    if (error && !this.isMissingAdminMigration(error)) {
+      throw classifySupabaseError('Failed to revoke admin session', error);
+    }
+  }
+
+  async revokeAllAdminSessions(username?: string): Promise<void> {
+    let query = this.client.from('admin_sessions').delete();
+    if (username) {
+      query = query.eq('username', username);
+    } else {
+      query = query.neq('username', '');
+    }
+    const { error } = await query;
+    if (error && !this.isMissingAdminMigration(error)) {
+      throw classifySupabaseError('Failed to revoke admin sessions', error);
     }
   }
 }

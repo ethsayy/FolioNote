@@ -43,7 +43,9 @@ export function RecoveryKeyModal({ notice, onAcknowledge }: RecoveryKeyModalProp
     URL.revokeObjectURL(url);
   };
 
-  const isRotation = notice.reason === 'recovery';
+  const isRecovery = notice.reason === 'recovery';
+  const isSettingsRotation = notice.reason === 'rotation';
+  const isReplacement = isRecovery || isSettingsRotation;
 
   return (
     <div
@@ -62,12 +64,14 @@ export function RecoveryKeyModal({ notice, onAcknowledge }: RecoveryKeyModalProp
               id="recovery-modal-title"
               className="text-xl font-bold tracking-tight text-[var(--text-primary)]"
             >
-              {isRotation ? 'Save your new recovery key' : 'Save your account recovery key'}
+              {isReplacement ? 'Save your new recovery key' : 'Save your account recovery key'}
             </h2>
             <p className="mt-1 text-sm text-[var(--text-secondary)]">
-              {isRotation
+              {isRecovery
                 ? 'Your password has been reset and your previous recovery key is now invalid. Save this replacement key before signing in.'
-                : 'FolioNote does not use email or phone numbers. This one-time key is the only way to reset your password if you forget it.'}
+                : isSettingsRotation
+                  ? 'Your previous recovery key has been invalidated. Save this replacement key offline before returning to Settings.'
+                  : 'FolioNote does not use email or phone numbers. This one-time key is the only way to reset your password if you forget it.'}
             </p>
           </div>
         </div>
@@ -137,7 +141,11 @@ export function RecoveryKeyModal({ notice, onAcknowledge }: RecoveryKeyModalProp
             onClick={onAcknowledge}
             className="rounded-lg bg-[var(--accent-primary)] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer whitespace-nowrap shrink-0"
           >
-            {isRotation ? 'Continue to Sign In' : 'Enter Study Workspace'}
+            {isRecovery
+              ? 'Continue to Sign In'
+              : isSettingsRotation
+                ? 'Return to Settings'
+                : 'Enter Study Workspace'}
           </button>
         </div>
       </div>
