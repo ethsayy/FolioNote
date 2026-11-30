@@ -820,12 +820,12 @@ test('Quizzes API releases quiz quota on Gemini failure and enforces sliding-win
   }
 });
 
-test('splitQuizBatchCounts keeps <=12 questions in one batch and balances larger quizzes across parallel batches', () => {
+test('splitQuizBatchCounts keeps <=18 questions in one batch and balances larger quizzes across parallel batches', () => {
   assert.deepEqual(splitQuizBatchCounts(5), [5]);
   assert.deepEqual(splitQuizBatchCounts(10), [10]);
-  assert.deepEqual(splitQuizBatchCounts(12), [12]);
+  assert.deepEqual(splitQuizBatchCounts(18), [18]);
   assert.deepEqual(splitQuizBatchCounts(20), [10, 10]);
-  assert.deepEqual(splitQuizBatchCounts(50), [13, 13, 12, 12]);
+  assert.deepEqual(splitQuizBatchCounts(50), [17, 17, 16]);
   const sum = splitQuizBatchCounts(37).reduce((a, b) => a + b, 0);
   assert.equal(sum, 37);
 });
