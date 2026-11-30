@@ -61,7 +61,21 @@ test('validateFileBatch enforces 10-file limit on custom formatting datasets', (
   assert.match(result.rejected[0].reason, /Maximum of 10 files allowed/);
 });
 
-test('validateFileBatch enforces per-file size and batch size caps', () => {
+test('validateFileBatch enforces 30 MB per-file size and 60 MB batch size caps', () => {
+  assert.equal(MAX_SOURCE_FILE_BYTES, 30 * 1024 * 1024);
+  const twentyFiveMb = validateFileBatch(
+    [],
+    [{ name: 'large_deck.pdf', size: 25 * 1024 * 1024 }],
+    {
+      allowedExtensions: SOURCE_ALLOWED_EXTENSIONS,
+      maxFiles: MAX_SOURCE_FILES_PER_JOB,
+      maxFileBytes: MAX_SOURCE_FILE_BYTES,
+      maxTotalBytes: MAX_SOURCE_BATCH_BYTES,
+    }
+  );
+  assert.equal(twentyFiveMb.accepted.length, 1);
+  assert.equal(twentyFiveMb.rejected.length, 0);
+
   const oversized = validateFileBatch(
     [],
     [{ name: 'huge.pdf', size: MAX_SOURCE_FILE_BYTES + 1 }],
@@ -73,7 +87,7 @@ test('validateFileBatch enforces per-file size and batch size caps', () => {
     }
   );
   assert.equal(oversized.accepted.length, 0);
-  assert.match(oversized.rejected[0].reason, /Exceeds per-file limit/);
+  assert.match(oversized.rejected[0].reason, /Exceeds per-file limit of 30\.00 MB/);
 });
 
 test('deriveNoteTitleFromFilename formats readable titles', () => {

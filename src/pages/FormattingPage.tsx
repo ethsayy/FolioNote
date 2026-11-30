@@ -666,7 +666,7 @@ export function FormattingPage() {
                 ? 'Replace reference files (optional)'
                 : 'Formatting reference files'
             }
-            helperText="Accepted: DOCX, PPTX, PDF, TXT, MD · Maximum 10 files per profile."
+            helperText="Accepted: DOCX, PPTX, PDF, TXT, MD · Maximum 10 files per profile (30 MB max per file)."
             allowedExtensions={FORMATTING_ALLOWED_EXTENSIONS}
             maxFiles={MAX_FORMATTING_FILES_PER_PROFILE}
             maxFileBytes={MAX_SOURCE_FILE_BYTES}

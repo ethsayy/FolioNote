@@ -2,8 +2,8 @@ import path from 'node:path';
 import JSZip from 'jszip';
 
 export const DEFAULT_MAX_ZIP_ENTRIES = 1000;
-export const DEFAULT_MAX_ZIP_TOTAL_BYTES = 50 * 1024 * 1024; // 50 MB uncompressed
-export const DEFAULT_MAX_ZIP_ENTRY_BYTES = 15 * 1024 * 1024; // 15 MB per uncompressed entry
+export const DEFAULT_MAX_ZIP_TOTAL_BYTES = 80 * 1024 * 1024; // 80 MB uncompressed
+export const DEFAULT_MAX_ZIP_ENTRY_BYTES = 35 * 1024 * 1024; // 35 MB per uncompressed entry
 export const DEFAULT_MAX_ZIP_DEPTH = 12;
 
 export const REJECTED_ACTIVE_EXTENSIONS = new Set([

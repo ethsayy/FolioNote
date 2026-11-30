@@ -17,8 +17,8 @@ export const FORMATTING_ALLOWED_EXTENSIONS = [
   '.md',
 ] as const;
 
-export const MAX_SOURCE_FILE_BYTES = 10 * 1024 * 1024; // 10 MB per file
-export const MAX_SOURCE_BATCH_BYTES = 30 * 1024 * 1024; // 30 MB combined batch
+export const MAX_SOURCE_FILE_BYTES = 30 * 1024 * 1024; // 30 MB per file
+export const MAX_SOURCE_BATCH_BYTES = 60 * 1024 * 1024; // 60 MB combined batch
 export const MAX_SOURCE_FILES_PER_JOB = 10;
 export const MAX_FORMATTING_FILES_PER_PROFILE = 10;
 

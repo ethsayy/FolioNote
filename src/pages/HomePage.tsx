@@ -408,7 +408,7 @@ export function HomePage() {
           <div className="mt-4 space-y-4">
             <UploadPanel
               label="Lesson source files"
-              helperText="Supports PPTX, DOCX, PDF, TXT, MD, and PNG/JPG/JPEG scans (10 MB max per file, 30 MB batch)."
+              helperText="Supports PPTX, DOCX, PDF, TXT, MD, and PNG/JPG/JPEG scans (30 MB max per file, 60 MB batch)."
               allowedExtensions={SOURCE_ALLOWED_EXTENSIONS}
               maxFiles={MAX_SOURCE_FILES_PER_JOB}
               maxFileBytes={MAX_SOURCE_FILE_BYTES}

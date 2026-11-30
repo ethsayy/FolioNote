@@ -374,6 +374,13 @@ async function parsePptx(buffer: Buffer): Promise<ParsedDocumentResult> {
 async function parsePdf(buffer: Buffer): Promise<ParsedDocumentResult> {
   const warnings: string[] = [];
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const pdfjsWorker = await import('pdfjs-dist/legacy/build/pdf.worker.mjs');
+  const globalWithPdfWorker = globalThis as typeof globalThis & {
+    pdfjsWorker?: typeof pdfjsWorker;
+  };
+  if (!globalWithPdfWorker.pdfjsWorker?.WorkerMessageHandler) {
+    globalWithPdfWorker.pdfjsWorker = pdfjsWorker;
+  }
 
   const loadingTask = pdfjs.getDocument({
     data: new Uint8Array(buffer),

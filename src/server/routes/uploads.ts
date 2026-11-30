@@ -86,7 +86,7 @@ export function createUploadsRouter(
   router.put(
     '/uploads/local/:uploadId',
     requireAuth,
-    express.raw({ type: '*/*', limit: '11mb' }),
+    express.raw({ type: '*/*', limit: '31mb' }),
     async (req, res, next) => {
       try {
         if (!workspaceRepo.saveLocalUploadBytes) {
@@ -159,7 +159,9 @@ export function createUploadsRouter(
           userId,
           processingStatus: 'failed',
         });
-        res.status(400).json({ error: 'Stored file exceeds the 10 MB size limit.' });
+        res.status(400).json({
+          error: `Stored file exceeds the ${(MAX_SOURCE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB size limit.`,
+        });
         return;
       }
 

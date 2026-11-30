@@ -78,7 +78,7 @@ export const BUILTIN_FORMATTING_REFERENCES: readonly BuiltinReferenceDoc[] = [
   },
 ];
 
-const MAX_REFERENCE_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_REFERENCE_DOWNLOAD_BYTES = 30 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 4;
 const FETCH_TIMEOUT_MS = 12_000;
 
@@ -182,7 +182,7 @@ async function fetchAllowlistedDocx(docId: string): Promise<{
       return {
         ok: false,
         status: 'inaccessible',
-        detail: 'Exported reference exceeds the 10 MB reference limit.',
+        detail: 'Exported reference exceeds the 30 MB reference limit.',
       };
     }
 
@@ -191,7 +191,7 @@ async function fetchAllowlistedDocx(docId: string): Promise<{
       return {
         ok: false,
         status: 'inaccessible',
-        detail: 'Exported reference exceeded the 10 MB reference limit.',
+        detail: 'Exported reference exceeded the 30 MB reference limit.',
       };
     }
 
