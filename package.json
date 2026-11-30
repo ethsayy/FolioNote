@@ -5,10 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build",
+    "build": "vite build && esbuild src/server/vercelHandler.ts --bundle --platform=node --target=node20 --format=esm --packages=external --outfile=api/index.mjs",
     "start": "tsx server.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist server.js api/index.mjs",
     "lint": "tsc --noEmit",
     "test": "tsx --test src/**/*.test.ts"
   },
