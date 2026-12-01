@@ -22929,7 +22929,7 @@ function buildStudyNoteResponseSchema(includeImages, strictDefaultMemorization =
   if (hasEmbeddedImages) {
     blockProperties.documentImageId = {
       type: Type3.STRING,
-      description: 'Exact embedded image identifier or filename (e.g. "img_1.png") from [Embedded Image: ...] markers or <embedded_document_images> that directly illustrates this specific term, definition, or paragraph.'
+      description: 'Exact embedded image identifier (e.g. "img_1.png" or "s1_img_1.png") from <embedded_document_images> that directly illustrates this specific term, definition, or paragraph. Put the ID ONLY here \u2014 never write "[Embedded Image: ...]" inside text fields.'
     };
   }
   if (includeImages) {
@@ -22974,7 +22974,7 @@ function buildStudyNoteResponseSchema(includeImages, strictDefaultMemorization =
   if (hasEmbeddedImages) {
     sectionProperties.documentImageId = {
       type: Type3.STRING,
-      description: "Optional exact embedded image filename/id from [Embedded Image: ...] when an embedded source image illustrates the section broadly rather than one specific block."
+      description: 'Optional exact embedded image id from <embedded_document_images> when an embedded source image illustrates the section broadly rather than one specific block. Put the ID ONLY here \u2014 never write "[Embedded Image: ...]" inside text fields.'
     };
   }
   if (includeImages) {
@@ -23018,42 +23018,129 @@ function buildStudyNoteResponseSchema(includeImages, strictDefaultMemorization =
 function sanitizeString(value, maxLen) {
   return typeof value === "string" ? value.replace(/\r\n/g, "\n").trim().slice(0, maxLen) : "";
 }
-function normalizeRawBlock(raw) {
-  if (!raw || typeof raw !== "object") return null;
+var EMBEDDED_IMAGE_MARKER_REGEX = /\[Embedded\s+Image:?\s*([^\]\r\n]+)\]/gi;
+var SHORTHAND_IMAGE_MARKER_REGEX = /\[(?:Image|Figure|Ref(?:erence)?\s*(?:Image|Figure)?):?\s*((?:s\d+_)?img_[a-zA-Z0-9_-]+(?:\.(?:png|jpg|jpeg|gif|webp))?[^\]\r\n]*)\]/gi;
+var SCRATCHPAD_IMAGE_LINE_REGEX = /^[ \t]*(?:->|•|-)?\s*(?:this is|see|attach(?:ed)?|image)\s*:?\s*(?:s\d+_)?img_[a-zA-Z0-9_-]+(?:\.(?:png|jpg|jpeg|gif|webp))?[ \t]*$/gim;
+function parseMarkerInner(rawInner) {
+  const trimmed = rawInner.trim();
+  if (!trimmed) return null;
+  const idMatch = trimmed.match(/^([^\s()|,;]+)/);
+  if (!idMatch) return null;
+  const id = idMatch[1].trim();
+  if (!id) return null;
+  let rest = trimmed.slice(idMatch[0].length).trim();
+  rest = rest.replace(/^[-|:–—]+\s*/, "").trim();
+  if (rest.startsWith("(") && rest.endsWith(")")) {
+    rest = rest.slice(1, -1).trim();
+  }
+  return {
+    id,
+    ...rest ? { caption: rest.slice(0, 300) } : {}
+  };
+}
+function cleanStrippedMarkerText(raw) {
+  return raw.replace(/\(\s*\)/g, "").replace(/[ \t]+([.,;:!?])/g, "$1").replace(/[ \t]{2,}/g, " ").replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+function extractAndStripEmbeddedImageMarkers(rawText) {
+  if (!rawText) return { text: "", refs: [] };
+  const refs = [];
+  const handleMatch = (_full, inner) => {
+    const parsed = parseMarkerInner(inner);
+    if (parsed) {
+      refs.push(parsed);
+    }
+    return " ";
+  };
+  const stripped = rawText.replace(EMBEDDED_IMAGE_MARKER_REGEX, handleMatch).replace(SHORTHAND_IMAGE_MARKER_REGEX, handleMatch).replace(SCRATCHPAD_IMAGE_LINE_REGEX, "");
+  return {
+    text: cleanStrippedMarkerText(stripped),
+    refs
+  };
+}
+function sanitizeAndStripString(value, maxLen, collectedRefs) {
+  const raw = sanitizeString(value, maxLen + 500);
+  if (!raw) return "";
+  const extracted = extractAndStripEmbeddedImageMarkers(raw);
+  if (collectedRefs && extracted.refs.length > 0) {
+    collectedRefs.push(...extracted.refs);
+  }
+  return extracted.text.slice(0, maxLen).trim();
+}
+function collectDocumentImageIds(explicitRawId, inlineRefs) {
+  const seen = /* @__PURE__ */ new Set();
+  const ids = [];
+  const addCandidate = (candidate) => {
+    const clean = candidate.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    ids.push(clean);
+  };
+  if (typeof explicitRawId === "string" && explicitRawId.trim()) {
+    const extracted = extractAndStripEmbeddedImageMarkers(explicitRawId);
+    if (extracted.refs.length > 0) {
+      for (const ref of extracted.refs) {
+        addCandidate(ref.id);
+      }
+    } else {
+      const parsed = parseMarkerInner(explicitRawId);
+      addCandidate(parsed?.id ?? explicitRawId);
+    }
+  }
+  for (const ref of inlineRefs) {
+    addCandidate(ref.id);
+  }
+  return ids;
+}
+function normalizeRawBlockWithMarkers(raw) {
+  const inlineRefs = [];
+  if (!raw || typeof raw !== "object") return { block: null, inlineRefs };
   const obj = raw;
   const kind = sanitizeString(obj.type, 40);
   if (kind === "paragraph") {
-    const text = sanitizeString(obj.text, 12e3);
-    return text ? { type: "paragraph", text } : null;
+    const text = sanitizeAndStripString(obj.text, 12e3, inlineRefs);
+    return { block: text ? { type: "paragraph", text } : null, inlineRefs };
   }
   if (kind === "bulletList" || kind === "numberedList") {
-    const items = Array.isArray(obj.items) ? obj.items.map((item) => sanitizeString(item, 2e3)).filter(Boolean).slice(0, 80) : [];
-    if (items.length === 0) return null;
-    return kind === "bulletList" ? { type: "bulletList", items } : { type: "numberedList", items };
+    const items = Array.isArray(obj.items) ? obj.items.map((item) => sanitizeAndStripString(item, 2e3, inlineRefs)).filter(Boolean).slice(0, 80) : [];
+    if (items.length === 0) return { block: null, inlineRefs };
+    return {
+      block: kind === "bulletList" ? { type: "bulletList", items } : { type: "numberedList", items },
+      inlineRefs
+    };
   }
   if (kind === "definition") {
-    const term = sanitizeString(obj.term, 240);
-    const explanation = sanitizeString(obj.explanation, 4e3) || sanitizeString(obj.text, 4e3);
+    const term = sanitizeAndStripString(obj.term, 240, inlineRefs);
+    const explanation = sanitizeAndStripString(obj.explanation, 4e3, inlineRefs) || sanitizeAndStripString(obj.text, 4e3, inlineRefs);
     if (!term || !explanation) {
       const fallback = term || explanation;
-      return fallback ? { type: "paragraph", text: fallback } : null;
+      return {
+        block: fallback ? { type: "paragraph", text: fallback } : null,
+        inlineRefs
+      };
     }
-    return { type: "definition", term, explanation };
+    return { block: { type: "definition", term, explanation }, inlineRefs };
   }
   if (kind === "callout") {
-    const label = sanitizeString(obj.label, 120) || "Note";
-    const text = sanitizeString(obj.text, 4e3);
-    return text ? { type: "callout", label, text } : null;
+    const label = sanitizeAndStripString(obj.label, 120, inlineRefs) || "Note";
+    const text = sanitizeAndStripString(obj.text, 4e3, inlineRefs);
+    return { block: text ? { type: "callout", label, text } : null, inlineRefs };
   }
   if (kind === "table") {
-    const headers = Array.isArray(obj.headers) ? obj.headers.map((h) => sanitizeString(h, 300)).filter(Boolean).slice(0, 12) : [];
+    const headers = Array.isArray(obj.headers) ? obj.headers.map((h) => sanitizeAndStripString(h, 300, inlineRefs)).filter(Boolean).slice(0, 12) : [];
     const rawRows = Array.isArray(obj.rows) ? obj.rows : [];
-    const rows = rawRows.filter((r) => Array.isArray(r)).map((row) => row.map((c) => sanitizeString(c, 1e3)).slice(0, Math.max(1, headers.length))).filter((row) => row.some((cell) => cell.length > 0)).slice(0, 60);
-    if (headers.length === 0 || rows.length === 0) return null;
-    return { type: "table", headers, rows };
+    const rows = rawRows.filter((r) => Array.isArray(r)).map(
+      (row) => row.map((c) => sanitizeAndStripString(c, 1e3, inlineRefs)).slice(0, Math.max(1, headers.length))
+    ).filter((row) => row.some((cell) => cell.length > 0)).slice(0, 60);
+    if (headers.length === 0 || rows.length === 0) return { block: null, inlineRefs };
+    return { block: { type: "table", headers, rows }, inlineRefs };
   }
-  const fallbackText = sanitizeString(obj.text, 12e3);
-  return fallbackText ? { type: "paragraph", text: fallbackText } : null;
+  const fallbackText = sanitizeAndStripString(obj.text, 12e3, inlineRefs);
+  return {
+    block: fallbackText ? { type: "paragraph", text: fallbackText } : null,
+    inlineRefs
+  };
 }
 function normalizeChunkAndExtractHints(rawJson, fallbackTitle, allowedSourceFiles) {
   if (!rawJson || typeof rawJson !== "object") {
@@ -23066,35 +23153,65 @@ function normalizeChunkAndExtractHints(rawJson, fallbackTitle, allowedSourceFile
   for (const rawSec of rawSections) {
     if (!rawSec || typeof rawSec !== "object") continue;
     const sec = rawSec;
-    const heading = sanitizeString(sec.heading, 240);
+    const headingRefs = [];
+    const heading = sanitizeAndStripString(sec.heading, 240, headingRefs);
     if (!heading) continue;
     const rawLevel = Number(sec.level);
     const level = rawLevel === 1 ? 1 : rawLevel === 3 ? 3 : 2;
     const rawBlocks = Array.isArray(sec.blocks) ? sec.blocks : [];
     const blocks = [];
-    const blockHints = [];
+    const blockHintsByIdx = /* @__PURE__ */ new Map();
+    const mergeBlockHint = (targetIdx, docIds, imageQuery, imageCaption) => {
+      if (docIds.length === 0 && !imageQuery) return;
+      const existing = blockHintsByIdx.get(targetIdx);
+      if (existing) {
+        for (const id of docIds) {
+          if (!existing.documentImageIds.some((d) => d.toLowerCase() === id.toLowerCase())) {
+            existing.documentImageIds.push(id);
+          }
+        }
+        if (!existing.documentImageId && existing.documentImageIds[0]) {
+          existing.documentImageId = existing.documentImageIds[0];
+        }
+        if (!existing.imageQuery && imageQuery) existing.imageQuery = imageQuery;
+        if (!existing.imageCaption && imageCaption) existing.imageCaption = imageCaption;
+      } else {
+        blockHintsByIdx.set(targetIdx, {
+          blockIndex: targetIdx,
+          ...docIds[0] ? { documentImageId: docIds[0] } : {},
+          documentImageIds: [...docIds],
+          imageQuery,
+          imageCaption
+        });
+      }
+    };
     for (const rawBlk of rawBlocks) {
-      const normalized = normalizeRawBlock(rawBlk);
-      if (!normalized) continue;
+      const { block: normalized, inlineRefs } = normalizeRawBlockWithMarkers(rawBlk);
+      const blkObj = rawBlk && typeof rawBlk === "object" ? rawBlk : null;
+      const docIds = collectDocumentImageIds(blkObj?.documentImageId, inlineRefs);
+      const imageQuery = blkObj ? sanitizeString(blkObj.imageQuery, 120) || void 0 : void 0;
+      const imageCaption = blkObj ? sanitizeAndStripString(blkObj.imageCaption, 300) || void 0 : void 0;
+      if (!normalized) {
+        mergeBlockHint(blocks.length - 1, docIds, imageQuery, imageCaption);
+        continue;
+      }
       const keptIdx = blocks.length;
       blocks.push(normalized);
-      if (rawBlk && typeof rawBlk === "object") {
-        const blkObj = rawBlk;
-        const documentImageId = sanitizeString(blkObj.documentImageId, 120) || void 0;
-        const imageQuery = sanitizeString(blkObj.imageQuery, 120) || void 0;
-        const imageCaption = sanitizeString(blkObj.imageCaption, 300) || void 0;
-        if (documentImageId || imageQuery) {
-          blockHints.push({
-            blockIndex: keptIdx,
-            documentImageId,
-            imageQuery,
-            imageCaption
-          });
-        }
-      }
+      mergeBlockHint(keptIdx, docIds, imageQuery, imageCaption);
       if (blocks.length >= 220) break;
     }
-    if (blocks.length === 0) continue;
+    const sectionDocImageIds = collectDocumentImageIds(sec.documentImageId, headingRefs);
+    const sectionImageQuery = sanitizeString(sec.imageQuery, 120) || void 0;
+    const sectionImageCaption = sanitizeAndStripString(sec.imageCaption, 300) || void 0;
+    if (blocks.length === 0) {
+      if (sectionDocImageIds.length === 0 && blockHintsByIdx.size === 0 && !sectionImageQuery) {
+        continue;
+      }
+      blocks.push({
+        type: "paragraph",
+        text: sectionImageCaption || heading
+      });
+    }
     const rawRefs = Array.isArray(sec.sourceRefs) ? sec.sourceRefs : [];
     const sourceRefs = rawRefs.filter((r) => Boolean(r && typeof r === "object")).map((r) => {
       const fileName = sanitizeString(r.fileName, 255);
@@ -23113,26 +23230,56 @@ function normalizeChunkAndExtractHints(rawJson, fallbackTitle, allowedSourceFile
       blocks,
       ...sourceRefs.length > 0 ? { sourceRefs } : {}
     });
-    const sectionDocImageId = sanitizeString(sec.documentImageId, 120) || void 0;
-    const sectionImageQuery = sanitizeString(sec.imageQuery, 120) || void 0;
-    const sectionImageCaption = sanitizeString(sec.imageCaption, 300) || void 0;
-    if (sectionDocImageId || sectionImageQuery || blockHints.length > 0) {
+    const blockHints = Array.from(blockHintsByIdx.values()).sort(
+      (a, b) => a.blockIndex - b.blockIndex
+    );
+    if (sectionDocImageIds.length > 0 || sectionImageQuery || blockHints.length > 0) {
       hints.push({
         sectionIndexOffset: localSecIdx,
         sectionHeading: heading,
-        sectionDocImageId,
+        ...sectionDocImageIds[0] ? { sectionDocImageId: sectionDocImageIds[0] } : {},
+        sectionDocImageIds,
         sectionImageQuery,
         sectionImageCaption,
         blockHints
       });
     }
   }
-  const summary = sanitizeString(raw.summary, 6e3) || void 0;
-  const reviewPoints = Array.isArray(raw.reviewPoints) ? raw.reviewPoints.map((p) => sanitizeString(p, 1e3)).filter(Boolean).slice(0, 40) : void 0;
+  const trailingInlineRefs = [];
+  const summary = sanitizeAndStripString(raw.summary, 6e3, trailingInlineRefs) || void 0;
+  const reviewPoints = Array.isArray(raw.reviewPoints) ? raw.reviewPoints.map((p) => sanitizeAndStripString(p, 1e3, trailingInlineRefs)).filter(Boolean).slice(0, 40) : void 0;
+  if (trailingInlineRefs.length > 0 && sections.length > 0) {
+    const lastSecIdx = sections.length - 1;
+    const lastBlkIdx = sections[lastSecIdx].blocks.length - 1;
+    const trailingIds = collectDocumentImageIds(void 0, trailingInlineRefs);
+    const existingHint = hints.find((h) => h.sectionIndexOffset === lastSecIdx);
+    if (existingHint) {
+      const targetBlkHint = existingHint.blockHints.find((b) => b.blockIndex === lastBlkIdx);
+      if (targetBlkHint) {
+        for (const id of trailingIds) {
+          if (!targetBlkHint.documentImageIds.some((d) => d.toLowerCase() === id.toLowerCase())) {
+            targetBlkHint.documentImageIds.push(id);
+          }
+        }
+      } else {
+        existingHint.blockHints.push({
+          blockIndex: lastBlkIdx,
+          documentImageIds: trailingIds
+        });
+      }
+    } else {
+      hints.push({
+        sectionIndexOffset: lastSecIdx,
+        sectionHeading: sections[lastSecIdx].heading,
+        sectionDocImageIds: [],
+        blockHints: [{ blockIndex: lastBlkIdx, documentImageIds: trailingIds }]
+      });
+    }
+  }
   const note = studyNoteSchema.parse({
     version: 1,
-    title: sanitizeString(raw.title, 180) || fallbackTitle,
-    subject: sanitizeString(raw.subject, 120) || void 0,
+    title: sanitizeAndStripString(raw.title, 180) || fallbackTitle,
+    subject: sanitizeAndStripString(raw.subject, 120) || void 0,
     sections,
     summary,
     reviewPoints: reviewPoints && reviewPoints.length > 0 ? reviewPoints : void 0
@@ -23169,7 +23316,7 @@ function buildSystemInstruction(input) {
     "Do not invent external facts, claims, or examples that are not supported by the source material. If part of the source is unclear or incomplete, mark it with a short callout for student review.",
     'MANDATORY LOSSLESS COVERAGE RULE (ZERO OMISSIONS): Convert 100% of <source_material> into complete study notes without dropping ANY numbered or lettered section (e.g. I, II, III, IV, V, VI; A, B, C), subsection, heading, table, table row, list item, worked example, or "Remember:" / "Important:" / "Difference to remember:" callout.',
     'TABLE & LIST RETENTION RULE: (1) For term/factor tables (such as "Factor | Meaning | Examples" or SWOT categories), emit every single row as a definition block containing BOTH the complete meaning AND examples (or as a complete table block) \u2014 NEVER output a bare list of term or category names without their descriptions and examples. (2) For comparison, decision, or mapping tables (such as "Opportunities vs. Possible Challenges" or "Your Characteristics -> Possible Career Paths"), preserve EVERY row and column using structured table blocks with **bolded** key phrases inside cells. (3) Preserve every action list, tip list, and "Example:" paragraph intact.',
-    hasEmbeddedImages ? 'EMBEDDED DOCUMENT IMAGES RULE: The original document contains embedded images marked inline as [Embedded Image: img_K.ext (...)] and listed under <embedded_document_images>. For every embedded image relevant to the notes, set documentImageId (e.g. "img_1.png") and a short imageCaption directly on the matching definition, paragraph, or callout block (or on the section if it illustrates the whole topic). Include ALL relevant embedded images from the source material without any cap.' : "",
+    hasEmbeddedImages ? 'EMBEDDED DOCUMENT IMAGES RULE: The original document contains embedded images marked inline as [Embedded Image: img_K.ext (...)] and listed under <embedded_document_images>. For every embedded image relevant to the notes, set documentImageId (for example "img_1.png" or "s1_img_1.png") and a short imageCaption directly on the matching definition, paragraph, or callout block (or on the section if it illustrates the whole topic). Include ALL relevant embedded images from the source material without any cap. CRITICAL: NEVER output "[Embedded Image: ...]", "[Image: ...]", "(marker: ...)", or raw image filenames (such as "s1_img_1.png" or "img_1.png") anywhere inside any text, explanation, items, table rows, heading, summary, or reviewPoints field \u2014 output the ID ONLY in documentImageId.' : "",
     input.includeImages ? 'STRICT TOPIC IMAGES RULE: Attach imageQuery (1-4 word encyclopedia noun) and imageCaption directly on individual definition, paragraph, or callout blocks (or on sections) whenever seeing a concrete physical item, component, mechanism, organism, anatomical structure, apparatus, historical artifact, or landmark directly clarifies that term or section (for example: "Erlenmeyer flask", "Mitochondrion", "Servo motor", "Parthenon"). If the user asks for reference images next to terms, attach imageQuery to EVERY concrete visual term/definition block (no fixed cap). STRICTLY OMIT imageQuery only for purely abstract concepts, equations, or grammar. Never invent image URLs.' : !hasEmbeddedImages ? "Do NOT include or describe generated images, diagrams, or image placeholders." : "",
     "Include accurate sourceRefs on each section using the exact fileName and page or slide numbers from the [Source: ...] markers when available.",
     isDefaultStudyNotes ? "DEFAULT TYPOGRAPHY STRUCTURE RULE: Use structured definition blocks (term + complete explanation including examples) for term/factor explanations so terms render distinctly at 12pt bold and descriptions at 11pt under 14pt section headers in Century Gothic, while keeping comparison/mapping tables as full table blocks and preserving every list, example, and reminder." : "",
@@ -23241,9 +23388,13 @@ function buildEmbeddedImageCatalog(sources) {
   });
   const resolveId = (rawHint, preferredFiles = []) => {
     let cleaned = rawHint.trim();
-    const markerMatch = cleaned.match(/\[Embedded Image:\s*([^\s\]()]+)/i);
+    const markerMatch = cleaned.match(/\[Embedded\s+Image:?\s*([^\]\r\n]+)\]/i);
     if (markerMatch) {
-      cleaned = markerMatch[1];
+      cleaned = markerMatch[1].trim();
+    }
+    const tokenMatch = cleaned.match(/^([^\s()|,;]+)/);
+    if (tokenMatch) {
+      cleaned = tokenMatch[1].trim();
     }
     const lower = cleaned.toLowerCase();
     if (!lower) return null;
@@ -23252,21 +23403,39 @@ function buildEmbeddedImageCatalog(sources) {
       if (candidates.length <= 1 || preferredSet.size === 0) return candidates[0] ?? null;
       return candidates.find((c) => preferredSet.has(c.sourceFileName.toLowerCase())) ?? candidates[0];
     };
-    const exact = list.filter(
-      (c) => c.promptId.toLowerCase() === lower || c.meta.fileName.toLowerCase() === lower || c.meta.id.toLowerCase() === lower
+    const exactPromptId = list.filter((c) => c.promptId.toLowerCase() === lower);
+    if (exactPromptId.length > 0) return rankMatches(exactPromptId);
+    const exactFileOrId = list.filter(
+      (c) => c.meta.fileName.toLowerCase() === lower || c.meta.id.toLowerCase() === lower
     );
-    if (exact.length > 0) return rankMatches(exact);
+    if (exactFileOrId.length > 0) return rankMatches(exactFileOrId);
     const stripped = lower.replace(/\.(png|jpg|jpeg|gif|webp)$/i, "");
     const fuzzy = list.filter((c) => {
-      const base = c.meta.fileName.toLowerCase().replace(/\.(png|jpg|jpeg|gif|webp)$/i, "");
-      return base === stripped || c.meta.id.toLowerCase() === stripped;
+      const promptBase = c.promptId.toLowerCase().replace(/\.(png|jpg|jpeg|gif|webp)$/i, "");
+      const fileBase = c.meta.fileName.toLowerCase().replace(/\.(png|jpg|jpeg|gif|webp)$/i, "");
+      return promptBase === stripped || fileBase === stripped || c.meta.id.toLowerCase() === stripped;
     });
-    return fuzzy.length > 0 ? rankMatches(fuzzy) : null;
+    if (fuzzy.length > 0) return rankMatches(fuzzy);
+    const withoutSrcPrefix = lower.replace(/^s\d+_/i, "");
+    if (withoutSrcPrefix !== lower) {
+      const withoutPrefixBase = withoutSrcPrefix.replace(/\.(png|jpg|jpeg|gif|webp)$/i, "");
+      const fallback = list.filter((c) => {
+        const fileBase = c.meta.fileName.toLowerCase().replace(/\.(png|jpg|jpeg|gif|webp)$/i, "");
+        return c.meta.fileName.toLowerCase() === withoutSrcPrefix || fileBase === withoutPrefixBase || c.meta.id.toLowerCase() === withoutPrefixBase;
+      });
+      if (fallback.length > 0) return rankMatches(fallback);
+    }
+    return null;
   };
   return { list, resolveId };
 }
 async function generateStudyNoteWithGemini(input) {
-  const { ai, model, candidateModels } = getGeminiClient();
+  const clientInfo = input.generateContentOverride ? {
+    ai: null,
+    model: "gemini-4-hydrogen",
+    candidateModels: ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]
+  } : getGeminiClient();
+  const { ai, model, candidateModels } = clientInfo;
   const chunks = buildSourceChunks(input.sources);
   const allowedSourceFiles = new Set(input.sources.map((s) => s.fileName));
   const includeImages = Boolean(input.includeImages);
@@ -23309,7 +23478,12 @@ async function generateStudyNoteWithGemini(input) {
     modelLoop: for (const candidateModel of candidateModels) {
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         try {
-          const response = await ai.models.generateContent({
+          const response = input.generateContentOverride ? await input.generateContentOverride({
+            model: candidateModel,
+            contents: userPrompt,
+            systemInstruction,
+            responseSchema
+          }) : await ai.models.generateContent({
             model: candidateModel,
             contents: userPrompt,
             config: {
@@ -23392,34 +23566,57 @@ async function generateStudyNoteWithGemini(input) {
   if (!includeImages && !hasEmbeddedImages) {
     return baseNote;
   }
-  const resolvedBySlot = /* @__PURE__ */ new Map();
+  const slotsBySection = /* @__PURE__ */ new Map();
+  const attachedSrcsBySection = /* @__PURE__ */ new Map();
+  const occupiedSlots = /* @__PURE__ */ new Set();
   const topicRequests = [];
+  const topicSlotCoords = /* @__PURE__ */ new Map();
+  const attachImageToSlot = (secIdx, afterBlockIdx, slotKey, imageBlock) => {
+    let seenInSec = attachedSrcsBySection.get(secIdx);
+    if (!seenInSec) {
+      seenInSec = /* @__PURE__ */ new Set();
+      attachedSrcsBySection.set(secIdx, seenInSec);
+    }
+    if (seenInSec.has(imageBlock.src)) {
+      return false;
+    }
+    seenInSec.add(imageBlock.src);
+    let secSlots = slotsBySection.get(secIdx);
+    if (!secSlots) {
+      secSlots = /* @__PURE__ */ new Map();
+      slotsBySection.set(secIdx, secSlots);
+    }
+    const list = secSlots.get(afterBlockIdx) ?? [];
+    list.push(imageBlock);
+    secSlots.set(afterBlockIdx, list);
+    occupiedSlots.add(slotKey);
+    return true;
+  };
   for (const hint of allHints) {
     const secIdx = hint.sectionIndexOffset;
     const section = baseNote.sections[secIdx];
     if (!section) continue;
     const preferredFiles = (section.sourceRefs ?? []).map((r) => r.fileName);
     for (const blkHint of hint.blockHints) {
-      const targetBlock = section.blocks[blkHint.blockIndex];
-      if (!targetBlock) continue;
-      const slotKey = `${secIdx}:${blkHint.blockIndex}`;
-      if (hasEmbeddedImages && blkHint.documentImageId) {
-        const matched = catalog.resolveId(blkHint.documentImageId, preferredFiles);
-        if (matched) {
-          resolvedBySlot.set(slotKey, {
-            secIdx,
-            afterBlockIdx: blkHint.blockIndex,
-            block: {
-              type: "image",
-              src: matched.meta.url,
-              alt: matched.meta.contextHint || `${section.heading} reference figure`,
-              ...blkHint.imageCaption ? { caption: blkHint.imageCaption } : matched.meta.contextHint ? { caption: matched.meta.contextHint } : {}
-            }
+      const clampedAfterIdx = blkHint.blockIndex < 0 ? -1 : Math.min(blkHint.blockIndex, section.blocks.length - 1);
+      const targetBlock = clampedAfterIdx >= 0 ? section.blocks[clampedAfterIdx] : section.blocks[0];
+      const slotKey = `${secIdx}:${clampedAfterIdx}`;
+      let attachedAnyEmbedded = false;
+      if (hasEmbeddedImages && blkHint.documentImageIds.length > 0) {
+        for (const rawDocId of blkHint.documentImageIds) {
+          const matched = catalog.resolveId(rawDocId, preferredFiles);
+          if (!matched) continue;
+          const caption = blkHint.imageCaption || matched.meta.contextHint;
+          attachImageToSlot(secIdx, clampedAfterIdx, slotKey, {
+            type: "image",
+            src: matched.meta.url,
+            alt: matched.meta.contextHint || `${section.heading} reference figure`,
+            ...caption ? { caption } : {}
           });
-          continue;
+          attachedAnyEmbedded = true;
         }
       }
-      if (includeImages && blkHint.imageQuery) {
+      if (!attachedAnyEmbedded && includeImages && blkHint.imageQuery && targetBlock) {
         topicRequests.push({
           targetKey: slotKey,
           sectionIndex: secIdx,
@@ -23428,27 +23625,27 @@ async function generateStudyNoteWithGemini(input) {
           imageQuery: blkHint.imageQuery,
           imageCaption: blkHint.imageCaption
         });
+        topicSlotCoords.set(slotKey, { secIdx, afterBlockIdx: clampedAfterIdx });
       }
     }
     const sectionSlotKey = `${secIdx}:section`;
     const sectionInsertIdx = Math.min(0, section.blocks.length - 1);
-    if (hasEmbeddedImages && hint.sectionDocImageId) {
-      const matched = catalog.resolveId(hint.sectionDocImageId, preferredFiles);
-      if (matched) {
-        resolvedBySlot.set(sectionSlotKey, {
-          secIdx,
-          afterBlockIdx: sectionInsertIdx,
-          block: {
-            type: "image",
-            src: matched.meta.url,
-            alt: matched.meta.contextHint || section.heading,
-            ...hint.sectionImageCaption ? { caption: hint.sectionImageCaption } : matched.meta.contextHint ? { caption: matched.meta.contextHint } : {}
-          }
+    let attachedSectionEmbedded = false;
+    if (hasEmbeddedImages && hint.sectionDocImageIds.length > 0) {
+      for (const rawDocId of hint.sectionDocImageIds) {
+        const matched = catalog.resolveId(rawDocId, preferredFiles);
+        if (!matched) continue;
+        const caption = hint.sectionImageCaption || matched.meta.contextHint;
+        attachImageToSlot(secIdx, sectionInsertIdx, sectionSlotKey, {
+          type: "image",
+          src: matched.meta.url,
+          alt: matched.meta.contextHint || section.heading,
+          ...caption ? { caption } : {}
         });
-        continue;
+        attachedSectionEmbedded = true;
       }
     }
-    if (includeImages && hint.sectionImageQuery) {
+    if (!attachedSectionEmbedded && includeImages && hint.sectionImageQuery) {
       topicRequests.push({
         targetKey: sectionSlotKey,
         sectionIndex: secIdx,
@@ -23457,6 +23654,7 @@ async function generateStudyNoteWithGemini(input) {
         imageQuery: hint.sectionImageQuery,
         imageCaption: hint.sectionImageCaption
       });
+      topicSlotCoords.set(sectionSlotKey, { secIdx, afterBlockIdx: sectionInsertIdx });
     }
   }
   if (includeImages && topicRequests.length > 0) {
@@ -23496,41 +23694,30 @@ async function generateStudyNoteWithGemini(input) {
     }
     for (const req of topicRequests) {
       const slotKey = req.targetKey ?? `${req.sectionIndex}:section`;
-      if (resolvedBySlot.has(slotKey)) continue;
+      if (occupiedSlots.has(slotKey)) continue;
       const hit = resolvedTopics.get(slotKey);
       if (!hit) continue;
-      const isSectionSlot = slotKey.endsWith(":section");
-      const blkIdx = isSectionSlot ? 0 : Number(slotKey.split(":")[1] ?? 0);
-      resolvedBySlot.set(slotKey, {
-        secIdx: req.sectionIndex,
-        afterBlockIdx: Number.isFinite(blkIdx) ? blkIdx : 0,
-        block: {
-          type: "image",
-          src: hit.src,
-          alt: hit.alt,
-          ...hit.caption ? { caption: hit.caption } : {}
-        }
+      const coords = topicSlotCoords.get(slotKey);
+      const afterBlockIdx = coords?.afterBlockIdx ?? (slotKey.endsWith(":section") ? 0 : Number(slotKey.split(":")[1] ?? 0));
+      attachImageToSlot(req.sectionIndex, Number.isFinite(afterBlockIdx) ? afterBlockIdx : 0, slotKey, {
+        type: "image",
+        src: hit.src,
+        alt: hit.alt,
+        ...hit.caption ? { caption: hit.caption } : {}
       });
     }
   }
-  if (resolvedBySlot.size === 0) {
+  if (slotsBySection.size === 0) {
     return baseNote;
-  }
-  const slotsBySection = /* @__PURE__ */ new Map();
-  for (const entry of resolvedBySlot.values()) {
-    let secSlots = slotsBySection.get(entry.secIdx);
-    if (!secSlots) {
-      secSlots = /* @__PURE__ */ new Map();
-      slotsBySection.set(entry.secIdx, secSlots);
-    }
-    const list = secSlots.get(entry.afterBlockIdx) ?? [];
-    list.push(entry.block);
-    secSlots.set(entry.afterBlockIdx, list);
   }
   const sectionsWithImages = baseNote.sections.map((section, secIdx) => {
     const secSlots = slotsBySection.get(secIdx);
     if (!secSlots || secSlots.size === 0) return section;
     const nextBlocks = [];
+    const leadingImages = secSlots.get(-1);
+    if (leadingImages) {
+      nextBlocks.push(...leadingImages);
+    }
     section.blocks.forEach((blk, blkIdx) => {
       nextBlocks.push(blk);
       const attachedImages = secSlots.get(blkIdx);

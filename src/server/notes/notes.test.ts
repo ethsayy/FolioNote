@@ -27,6 +27,8 @@ import {
 import {
   buildNotePromptForChunk,
   buildSystemInstruction,
+  extractAndStripEmbeddedImageMarkers,
+  generateStudyNoteWithGemini,
   normalizeChunkAndExtractHints,
   normalizeRawStudyNoteResponse,
 } from '../ai/noteGenerator';
@@ -1586,7 +1588,7 @@ test('Uncapped per-term image hints, embedded image prompts, and block hint extr
   }
 });
 
-async function buildDocxWithFourPngsBuffer(): Promise<Buffer> {
+async function buildDocxWithFourPngsBuffer(colorSeed = 0): Promise<Buffer> {
   const zip = new JSZip();
   zip.file(
     '[Content_Types].xml',
@@ -1633,9 +1635,9 @@ async function buildDocxWithFourPngsBuffer(): Promise<Buffer> {
     const height = 24;
     const rgba = new Uint8Array(width * height * 4);
     for (let p = 0; p < width * height; p += 1) {
-      rgba[p * 4] = (i * 40) % 255;
-      rgba[p * 4 + 1] = (20 + i * 35) % 255;
-      rgba[p * 4 + 2] = 200;
+      rgba[p * 4] = (i * 40 + colorSeed * 17) % 255;
+      rgba[p * 4 + 1] = (20 + i * 35 + colorSeed * 29) % 255;
+      rgba[p * 4 + 2] = (200 + colorSeed * 37) % 255;
       rgba[p * 4 + 3] = 255;
     }
     const pngBuf = encodeRawPixelsToPng({ width, height, channels: 4, data: rgba });
@@ -1930,6 +1932,232 @@ test('cleanModelName, getCandidateModels, and isTransientUpstreamError handle 50
   assert.equal(isTransientUpstreamError(new Error('Syntax error in JSON')), false);
 });
 
+test('extractAndStripEmbeddedImageMarkers and multi-source generateStudyNoteWithGemini convert literal [Embedded Image: ...] markers into real app & DOCX images', async () => {
+  // 1. Direct marker extraction & stripping unit checks
+  const inline = extractAndStripEmbeddedImageMarkers(
+    'Closed-loop **actuator** with feedback. [Embedded Image: s1_img_4.png (Page 3)]'
+  );
+  assert.equal(inline.text, 'Closed-loop **actuator** with feedback.');
+  assert.deepEqual(inline.refs, [{ id: 's1_img_4.png', caption: 'Page 3' }]);
 
+  const shorthand = extractAndStripEmbeddedImageMarkers(
+    'Optical sensor measuring shaft position. [Image: s1_img_2.png - Optical encoder showing disc rotation.]\n-> This is s1_img_1.png'
+  );
+  assert.equal(shorthand.text, 'Optical sensor measuring shaft position.');
+  assert.deepEqual(shorthand.refs, [
+    { id: 's1_img_2.png', caption: 'Optical encoder showing disc rotation.' },
+  ]);
 
+  const standalone = extractAndStripEmbeddedImageMarkers('[Embedded Image: s2_img_1.png (Slide 2)]');
+  assert.equal(standalone.text, '');
+  assert.deepEqual(standalone.refs, [{ id: 's2_img_1.png', caption: 'Slide 2' }]);
 
+  const sysInst = buildSystemInstruction({
+    formattingProfile: applyDefaultStudyNotesRules({
+      name: 'Default Study Notes',
+      headingHierarchy: ['H1', 'H2'],
+      organization: 'Sectioned',
+      definitions: 'Bold terms',
+      lists: ['bulleted'],
+      examples: true,
+      tables: DEFAULT_STUDY_NOTES_TABLES_STYLE,
+      summarySection: true,
+      tone: 'Academic',
+      formattingRules: [DEFAULT_STUDY_NOTES_EXHAUSTIVE_RULE],
+    }),
+    translateToEnglish: false,
+    includeImages: false,
+    hasEmbeddedImages: true,
+  });
+  assert.match(sysInst, /NEVER output "\[Embedded Image:/i);
+
+  // 2. Full multi-source pipeline via HTTP POST /api/notes/generate -> Tiptap -> DOCX
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-marker-fix-'));
+  const authRepo = new LocalDevAuthRepository(path.join(tmpDir, 'auth.json'));
+  const workspaceRepo = new LocalDevWorkspaceRepository(path.join(tmpDir, 'ws'));
+  const notesRepo = new LocalDevNotesRepository(path.join(tmpDir, 'notes'));
+  const config = loadServerConfig({
+    NODE_ENV: 'test',
+    APP_URL: 'http://127.0.0.1:3000',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+  });
+
+  const app = createApp({
+    repo: authRepo,
+    workspaceRepo,
+    notesRepo,
+    config,
+    notesDeps: {
+      generateStudyNote: async (input) =>
+        generateStudyNoteWithGemini({
+          ...input,
+          generateContentOverride: async () => ({
+            text: JSON.stringify({
+              title: input.title,
+              subject: 'Robotics',
+              sections: [
+                {
+                  heading: 'Actuators & Sensors',
+                  level: 1,
+                  sourceRefs: [{ fileName: 'robotics-a.docx' }, { fileName: 'robotics-b.docx' }],
+                  blocks: [
+                    // Inline marker inside definition WITHOUT setting documentImageId
+                    {
+                      type: 'definition',
+                      term: 'Rotary Encoder',
+                      explanation:
+                        'Tracks **shaft angle** cleanly. [Embedded Image: s1_img_4.png (Page 3)]',
+                    },
+                    // Standalone placeholder paragraph containing ONLY the marker
+                    {
+                      type: 'paragraph',
+                      text: '[Embedded Image: s2_img_1.png (Slide 1)]',
+                    },
+                    // Multiple markers in a single bulletList + noisy documentImageId format
+                    {
+                      type: 'bulletList',
+                      items: [
+                        'Uses **PWM** control [Embedded Image: s1_img_1.png (Page 1)]',
+                        'Pairs with **stepper drivers** [Embedded Image: s1_img_2.png (Page 2)]',
+                      ],
+                      documentImageId: 's1_img_3.png (Page 2)',
+                    },
+                  ],
+                },
+              ],
+              summary: 'Review diagrams [Embedded Image: s2_img_2.png (Slide 2)].',
+              reviewPoints: ['Remember encoder feedback [Embedded Image: s1_img_4.png (Page 3)].'],
+            }),
+          }),
+        }),
+    },
+  });
+
+  const server = app.listen(0);
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function uploadAndParseDocx(cookie: string, fileName: string, docxBytes: Buffer) {
+    const intentRes = await fetch(`${baseUrl}/api/uploads/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookie },
+      body: JSON.stringify({
+        purpose: 'source_material',
+        fileName,
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: docxBytes.length,
+      }),
+    });
+    assert.equal(intentRes.status, 201);
+    const intent = (await intentRes.json()) as {
+      upload: { id: string };
+      uploadTarget: { uploadUrl: string };
+    };
+    const putRes = await fetch(`${baseUrl}${intent.uploadTarget.uploadUrl}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookie,
+      },
+      body: new Uint8Array(docxBytes),
+    });
+    assert.equal(putRes.status, 200);
+    const parseRes = await fetch(`${baseUrl}/api/uploads/${intent.upload.id}/parse`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookie },
+    });
+    assert.equal(parseRes.status, 200);
+    const parsedData = (await parseRes.json()) as {
+      parsed: {
+        text: string;
+        embeddedImages?: Array<{
+          id: string;
+          fileName: string;
+          mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+          width: number;
+          height: number;
+          contextHint?: string;
+          url: string;
+        }>;
+      };
+    };
+    return {
+      uploadId: intent.upload.id,
+      fileName,
+      text: parsedData.parsed.text,
+      embeddedImages: parsedData.parsed.embeddedImages ?? [],
+    };
+  }
+
+  try {
+    const reg = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'marker_tester',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(reg.status, 201);
+    const cookie = (reg.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const docxA = await buildDocxWithFourPngsBuffer(0);
+    const docxB = await buildDocxWithFourPngsBuffer(1);
+    const srcA = await uploadAndParseDocx(cookie, 'robotics-a.docx', docxA);
+    const srcB = await uploadAndParseDocx(cookie, 'robotics-b.docx', docxB);
+
+    const genRes = await fetch(`${baseUrl}/api/notes/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookie },
+      body: JSON.stringify({
+        title: 'Robotics Embedded Marker Test',
+        formattingProfileId: 'default-study-notes',
+        translateToEnglish: false,
+        includeImages: false,
+        idempotencyKey: 'marker_strip_resolve_1',
+        sources: [srcA, srcB],
+      }),
+    });
+    assert.equal(genRes.status, 201);
+    const genData = (await genRes.json()) as {
+      note: { id: string; editorJson: TiptapDoc; studyNoteJson: StudyNote };
+    };
+
+    // 1) Zero literal "[Embedded Image:" strings anywhere in editor text or studyNoteJson
+    const plain = extractPlainTextFromTiptap(genData.note.editorJson);
+    assert.doesNotMatch(plain, /\[Embedded\s+Image/i);
+    assert.doesNotMatch(JSON.stringify(genData.note.studyNoteJson), /\[Embedded\s+Image/i);
+    assert.match(plain, /Tracks shaft angle cleanly\./);
+
+    // 2) All 6 distinct referenced embedded images (s1 img_1..4 + s2 img_1..2) resolved into image nodes
+    const imgNodes = genData.note.editorJson.content.filter((n) => n.type === 'image');
+    assert.equal(imgNodes.length, 6);
+    for (const imgNode of imgNodes) {
+      const src = String(imgNode.attrs?.src ?? '');
+      assert.match(src, new RegExp(`^/api/notes/${genData.note.id}/assets/img_`));
+      const assetRes = await fetch(`${baseUrl}${src}`, { headers: { Cookie: cookie } });
+      assert.equal(assetRes.status, 200);
+      assert.equal(assetRes.headers.get('content-type'), 'image/png');
+    }
+
+    // 3) DOCX export embeds all 6 PNGs cleanly and contains zero "[Embedded Image" text
+    const docxRes = await fetch(`${baseUrl}/api/notes/${genData.note.id}/docx`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(docxRes.status, 200);
+    const exportedZip = await JSZip.loadAsync(Buffer.from(await docxRes.arrayBuffer()));
+    const docXml = await exportedZip.file('word/document.xml')?.async('string');
+    assert.ok(docXml);
+    assert.doesNotMatch(docXml, /Embedded\s+Image/i);
+    assert.equal((docXml.match(/<a:blip /g) ?? []).length, 6);
+    const mediaEntries = Object.keys(exportedZip.files).filter((k) => k.startsWith('word/media/'));
+    assert.equal(mediaEntries.length, 6);
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
