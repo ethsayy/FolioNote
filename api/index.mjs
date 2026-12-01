@@ -13545,6 +13545,39 @@ var GeminiUpstreamError = class extends Error {
     this.statusCode = statusCode;
   }
 };
+function cleanModelName(rawModel) {
+  const trimmed = rawModel.trim().replace(/^models\//i, "");
+  if (/^gemini-1\.5-|^gemini-2\.0-|^gemini-2\.5-flash/i.test(trimmed)) {
+    return "gemini-4-hydrogen";
+  }
+  return trimmed || "gemini-4-hydrogen";
+}
+function getCandidateModels(primaryModel) {
+  const cleaned = cleanModelName(primaryModel);
+  const candidates = [cleaned];
+  if (cleaned === "gemini-4-hydrogen") {
+    candidates.push("gemini-3.1-flash-lite");
+  } else if (cleaned === "gemini-3.1-flash-lite") {
+    candidates.push("gemini-4-hydrogen");
+  } else {
+    if (!candidates.includes("gemini-3.1-flash-lite")) {
+      candidates.push("gemini-3.1-flash-lite");
+    }
+    if (!candidates.includes("gemini-4-hydrogen")) {
+      candidates.push("gemini-4-hydrogen");
+    }
+  }
+  return candidates;
+}
+function isTransientUpstreamError(err) {
+  if (err instanceof GeminiUpstreamError && (err.statusCode === 503 || err.statusCode === 429)) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(503|429)\b|UNAVAILABLE|overloaded|high demand|temporarily unavailable|spikes in demand|RESOURCE_EXHAUSTED/i.test(
+    msg
+  );
+}
 function getGeminiClient() {
   const config = getServerConfig();
   if (!config.geminiApiKey || config.geminiApiKey === "MY_GEMINI_API_KEY") {
@@ -13560,7 +13593,9 @@ function getGeminiClient() {
       }
     }
   });
-  return { ai, model: config.geminiModel };
+  const model = cleanModelName(config.geminiModel);
+  const candidateModels = getCandidateModels(model);
+  return { ai, model, candidateModels };
 }
 function normalizeGeminiError(error) {
   if (error instanceof GeminiConfigurationError || error instanceof GeminiUpstreamError) {
@@ -23231,7 +23266,7 @@ function buildEmbeddedImageCatalog(sources) {
   return { list, resolveId };
 }
 async function generateStudyNoteWithGemini(input) {
-  const { ai, model } = getGeminiClient();
+  const { ai, model, candidateModels } = getGeminiClient();
   const chunks = buildSourceChunks(input.sources);
   const allowedSourceFiles = new Set(input.sources.map((s) => s.fileName));
   const includeImages = Boolean(input.includeImages);
@@ -23271,33 +23306,47 @@ async function generateStudyNoteWithGemini(input) {
     });
     let parsedChunk = null;
     let lastError = null;
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: userPrompt,
-          config: {
-            systemInstruction,
-            responseMimeType: "application/json",
-            responseSchema
+    modelLoop: for (const candidateModel of candidateModels) {
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+          const response = await ai.models.generateContent({
+            model: candidateModel,
+            contents: userPrompt,
+            config: {
+              systemInstruction,
+              responseMimeType: "application/json",
+              responseSchema
+            }
+          });
+          const rawText = (response.text ?? "").trim();
+          if (!rawText) {
+            throw new GeminiUpstreamError("Gemini returned an empty study note response.", 502);
           }
-        });
-        const rawText = (response.text ?? "").trim();
-        if (!rawText) {
-          throw new GeminiUpstreamError("Gemini returned an empty study note response.", 502);
-        }
-        const rawJson = JSON.parse(rawText);
-        parsedChunk = normalizeChunkAndExtractHints(
-          rawJson,
-          input.title,
-          allowedSourceFiles
-        );
-        break;
-      } catch (err) {
-        lastError = err;
-        const isParseOrSchema = err instanceof SyntaxError || err instanceof Error && err.name === "ZodError";
-        if (!isParseOrSchema || attempt === 2) {
-          throw normalizeGeminiError(err);
+          const rawJson = JSON.parse(rawText);
+          parsedChunk = normalizeChunkAndExtractHints(
+            rawJson,
+            input.title,
+            allowedSourceFiles
+          );
+          break modelLoop;
+        } catch (err) {
+          lastError = err;
+          const isParseOrSchema = err instanceof SyntaxError || err instanceof Error && err.name === "ZodError";
+          if (isTransientUpstreamError(err)) {
+            console.warn(
+              `[gemini noteGenerator] Model ${candidateModel} returned transient 503/high demand (attempt ${attempt}/2).`,
+              err instanceof Error ? err.message.slice(0, 140) : err
+            );
+            if (attempt === 1) {
+              await new Promise((r) => setTimeout(r, 1200));
+              continue;
+            }
+            break;
+          }
+          if (isParseOrSchema && attempt === 1) {
+            continue;
+          }
+          break;
         }
       }
     }
@@ -25087,16 +25136,17 @@ ${notesBlock}
   return { userPrompt, shortIdMap };
 }
 async function generateQuizBatchWithGemini(params) {
-  const { ai, model } = getGeminiClient();
+  const { ai, model, candidateModels } = getGeminiClient();
   const systemInstruction = buildQuizSystemInstruction({
     questionTypes: params.questionTypes,
     noteCount: params.notes.length
   });
   const { userPrompt, shortIdMap } = buildQuizUserPrompt(params);
-  const thinkingConfig = getFastThinkingConfig(model);
   let lastError = null;
   let validationRetries = 0;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const currentModel = attempt > 1 && candidateModels.length > 1 ? candidateModels[(attempt - 1) % candidateModels.length] : model;
+    const thinkingConfig = getFastThinkingConfig(currentModel);
     const remainingMs = params.deadlineAtMs - Date.now();
     if (remainingMs <= 500) {
       throw new GeminiUpstreamError(
@@ -25108,7 +25158,7 @@ async function generateQuizBatchWithGemini(params) {
     const timer = setTimeout(() => controller.abort(), remainingMs);
     try {
       const response = await ai.models.generateContent({
-        model,
+        model: currentModel,
         contents: validationRetries === 0 ? userPrompt : `${userPrompt}
 
 RETRY FIX (${lastError instanceof Error ? lastError.message : "invalid format"}): Return EXACTLY ${params.questionCount} valid questions using only ${params.questionTypes.join(", ")}.`,

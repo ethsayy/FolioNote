@@ -19,7 +19,46 @@ export class GeminiUpstreamError extends Error {
   }
 }
 
-export function getGeminiClient(): { ai: GoogleGenAI; model: string } {
+export function cleanModelName(rawModel: string): string {
+  const trimmed = rawModel.trim().replace(/^models\//i, '');
+  // Map deprecated models to active equivalents as required by @google/genai guidelines
+  if (/^gemini-1\.5-|^gemini-2\.0-|^gemini-2\.5-flash/i.test(trimmed)) {
+    return 'gemini-4-hydrogen';
+  }
+  return trimmed || 'gemini-4-hydrogen';
+}
+
+export function getCandidateModels(primaryModel: string): string[] {
+  const cleaned = cleanModelName(primaryModel);
+  const candidates: string[] = [cleaned];
+
+  if (cleaned === 'gemini-4-hydrogen') {
+    candidates.push('gemini-3.1-flash-lite');
+  } else if (cleaned === 'gemini-3.1-flash-lite') {
+    candidates.push('gemini-4-hydrogen');
+  } else {
+    if (!candidates.includes('gemini-3.1-flash-lite')) {
+      candidates.push('gemini-3.1-flash-lite');
+    }
+    if (!candidates.includes('gemini-4-hydrogen')) {
+      candidates.push('gemini-4-hydrogen');
+    }
+  }
+
+  return candidates;
+}
+
+export function isTransientUpstreamError(err: unknown): boolean {
+  if (err instanceof GeminiUpstreamError && (err.statusCode === 503 || err.statusCode === 429)) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(503|429)\b|UNAVAILABLE|overloaded|high demand|temporarily unavailable|spikes in demand|RESOURCE_EXHAUSTED/i.test(
+    msg
+  );
+}
+
+export function getGeminiClient(): { ai: GoogleGenAI; model: string; candidateModels: string[] } {
   const config = getServerConfig();
   if (!config.geminiApiKey || config.geminiApiKey === 'MY_GEMINI_API_KEY') {
     throw new GeminiConfigurationError(
@@ -36,7 +75,9 @@ export function getGeminiClient(): { ai: GoogleGenAI; model: string } {
     },
   });
 
-  return { ai, model: config.geminiModel };
+  const model = cleanModelName(config.geminiModel);
+  const candidateModels = getCandidateModels(model);
+  return { ai, model, candidateModels };
 }
 
 export function normalizeGeminiError(error: unknown): Error {

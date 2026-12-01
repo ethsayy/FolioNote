@@ -8,7 +8,12 @@ import {
   type StudyNoteBlock,
   type StudyNoteSection,
 } from '../../shared/schemas';
-import { getGeminiClient, GeminiUpstreamError, normalizeGeminiError } from './geminiClient';
+import {
+  getGeminiClient,
+  GeminiUpstreamError,
+  isTransientUpstreamError,
+  normalizeGeminiError,
+} from './geminiClient';
 import {
   resolveTopicImagesByTarget,
   type ResolveTopicImagesByTargetFn,
@@ -588,7 +593,7 @@ function buildEmbeddedImageCatalog(
 export async function generateStudyNoteWithGemini(
   input: GenerateNoteInput
 ): Promise<StudyNote> {
-  const { ai, model } = getGeminiClient();
+  const { ai, model, candidateModels } = getGeminiClient();
   const chunks = buildSourceChunks(input.sources);
   const allowedSourceFiles = new Set(input.sources.map((s) => s.fileName));
   const includeImages = Boolean(input.includeImages);
@@ -640,38 +645,56 @@ export async function generateStudyNoteWithGemini(
     let parsedChunk: { note: StudyNote; hints: RawChunkHintRecord[] } | null = null;
     let lastError: unknown = null;
 
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: userPrompt,
-          config: {
-            systemInstruction,
-            responseMimeType: 'application/json',
-            responseSchema,
-          },
-        });
+    modelLoop: for (const candidateModel of candidateModels) {
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+          const response = await ai.models.generateContent({
+            model: candidateModel,
+            contents: userPrompt,
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema,
+            },
+          });
 
-        const rawText = (response.text ?? '').trim();
-        if (!rawText) {
-          throw new GeminiUpstreamError('Gemini returned an empty study note response.', 502);
-        }
+          const rawText = (response.text ?? '').trim();
+          if (!rawText) {
+            throw new GeminiUpstreamError('Gemini returned an empty study note response.', 502);
+          }
 
-        const rawJson = JSON.parse(rawText);
-        parsedChunk = normalizeChunkAndExtractHints(
-          rawJson,
-          input.title,
-          allowedSourceFiles
-        );
-        break;
-      } catch (err) {
-        lastError = err;
-        // Retry once only on malformed JSON / schema validation issues
-        const isParseOrSchema =
-          err instanceof SyntaxError ||
-          (err instanceof Error && err.name === 'ZodError');
-        if (!isParseOrSchema || attempt === 2) {
-          throw normalizeGeminiError(err);
+          const rawJson = JSON.parse(rawText);
+          parsedChunk = normalizeChunkAndExtractHints(
+            rawJson,
+            input.title,
+            allowedSourceFiles
+          );
+          break modelLoop;
+        } catch (err) {
+          lastError = err;
+          const isParseOrSchema =
+            err instanceof SyntaxError ||
+            (err instanceof Error && err.name === 'ZodError');
+
+          if (isTransientUpstreamError(err)) {
+            console.warn(
+              `[gemini noteGenerator] Model ${candidateModel} returned transient 503/high demand (attempt ${attempt}/2).`,
+              err instanceof Error ? err.message.slice(0, 140) : err
+            );
+            if (attempt === 1) {
+              await new Promise((r) => setTimeout(r, 1200));
+              continue;
+            }
+            // Proceed to next candidate model if available
+            break;
+          }
+
+          if (isParseOrSchema && attempt === 1) {
+            continue;
+          }
+
+          // If unsupported model or permanent error on this candidate, try fallback
+          break;
         }
       }
     }

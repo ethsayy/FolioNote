@@ -426,19 +426,23 @@ async function generateQuizBatchWithGemini(params: {
   totalBatches: number;
   deadlineAtMs: number;
 }): Promise<QuizQuestion[]> {
-  const { ai, model } = getGeminiClient();
+  const { ai, model, candidateModels } = getGeminiClient();
   const systemInstruction = buildQuizSystemInstruction({
     questionTypes: params.questionTypes,
     noteCount: params.notes.length,
   });
 
   const { userPrompt, shortIdMap } = buildQuizUserPrompt(params);
-
-  const thinkingConfig = getFastThinkingConfig(model);
   let lastError: unknown = null;
   let validationRetries = 0;
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const currentModel =
+      attempt > 1 && candidateModels.length > 1
+        ? candidateModels[(attempt - 1) % candidateModels.length]!
+        : model;
+    const thinkingConfig = getFastThinkingConfig(currentModel);
+
     const remainingMs = params.deadlineAtMs - Date.now();
     if (remainingMs <= 500) {
       throw new GeminiUpstreamError(
@@ -452,7 +456,7 @@ async function generateQuizBatchWithGemini(params: {
 
     try {
       const response = await ai.models.generateContent({
-        model,
+        model: currentModel,
         contents:
           validationRetries === 0
             ? userPrompt

@@ -13,7 +13,12 @@ import {
 import type { StudyNote, TiptapDoc } from '../../shared/schemas';
 import { isAllowedNoteImageUrl, sanitizeTiptapDoc } from '../../shared/tiptapSanitizer';
 import { createApp } from '../app';
-import { GeminiUpstreamError } from '../ai/geminiClient';
+import {
+  cleanModelName,
+  getCandidateModels,
+  GeminiUpstreamError,
+  isTransientUpstreamError,
+} from '../ai/geminiClient';
 import {
   cleanWikimediaThumbnailUrl,
   MAX_TOPIC_IMAGES_PER_NOTE,
@@ -1891,6 +1896,40 @@ test('Embedded DOCX images (4+), upload->note asset promotion, user isolation, D
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('cleanModelName, getCandidateModels, and isTransientUpstreamError handle 503 spikes with model failover', () => {
+  // 1. Deprecated models are cleanly mapped to active models
+  assert.equal(cleanModelName('models/gemini-2.5-flash'), 'gemini-4-hydrogen');
+  assert.equal(cleanModelName('gemini-2.0-flash'), 'gemini-4-hydrogen');
+  assert.equal(cleanModelName('gemini-4-hydrogen'), 'gemini-4-hydrogen');
+  assert.equal(cleanModelName('gemini-3.1-flash-lite'), 'gemini-3.1-flash-lite');
+
+  // 2. Candidate failover tiers: hydrogen falls back to flash-lite, and flash-lite falls back to hydrogen
+  const hydrogenCandidates = getCandidateModels('gemini-4-hydrogen');
+  assert.deepEqual(hydrogenCandidates, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+
+  const liteCandidates = getCandidateModels('gemini-3.1-flash-lite');
+  assert.deepEqual(liteCandidates, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+
+  // Custom model tries custom first, then high-availability tiers
+  const customCandidates = getCandidateModels('my-fine-tuned-model');
+  assert.equal(customCandidates[0], 'my-fine-tuned-model');
+  assert.ok(customCandidates.includes('gemini-3.1-flash-lite'));
+  assert.ok(customCandidates.includes('gemini-4-hydrogen'));
+
+  // 3. Transient error detection detects 503, 429, and upstream capacity spikes
+  assert.equal(isTransientUpstreamError(new GeminiUpstreamError('Service down', 503)), true);
+  assert.equal(isTransientUpstreamError(new GeminiUpstreamError('Rate limited', 429)), true);
+  assert.equal(isTransientUpstreamError(new GeminiUpstreamError('Invalid prompt', 400)), false);
+  assert.equal(
+    isTransientUpstreamError(
+      new Error('This model is currently experiencing high demand. Spikes in demand are usually temporary.')
+    ),
+    true
+  );
+  assert.equal(isTransientUpstreamError(new Error('Syntax error in JSON')), false);
+});
+
 
 
 
