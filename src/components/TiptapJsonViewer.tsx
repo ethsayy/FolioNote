@@ -90,7 +90,8 @@ function renderInlineNodes(
   keyPrefix: string,
   showCursorAtEnd = false,
   cursorMode: TypewriterCursorMode = 'none',
-  cursorRef?: RefObject<HTMLSpanElement | null>
+  cursorRef?: RefObject<HTMLSpanElement | null>,
+  markLeadingTerm = false
 ) {
   const items = Array.isArray(nodes) ? nodes : [];
   if (items.length === 0) {
@@ -120,6 +121,12 @@ function renderInlineNodes(
         const isUnderline = marks.some((m) => m.type === 'underline');
         const isCode = marks.some((m) => m.type === 'code');
 
+        const isLeadingTerm =
+          markLeadingTerm &&
+          idx === 0 &&
+          isBold &&
+          (text.trimEnd().endsWith(':') || items.length === 1);
+
         let el: React.ReactNode = text;
         if (isCode) {
           el = (
@@ -128,7 +135,7 @@ function renderInlineNodes(
             </code>
           );
         }
-        if (isBold) el = <strong>{el}</strong>;
+        if (isBold) el = <strong className={isLeadingTerm ? 'note-term' : undefined}>{el}</strong>;
         if (isItalic) el = <em>{el}</em>;
         if (isUnderline) el = <span className="underline underline-offset-2">{el}</span>;
 
@@ -201,7 +208,7 @@ function renderBlockNode(
           key={key}
           className={`mt-3 text-[15px] leading-relaxed text-[var(--text-primary)] ${alignClass}`}
         >
-          {renderInlineNodes(node.content, key, isLastRootBlock, cursorMode, cursorRef)}
+          {renderInlineNodes(node.content, key, isLastRootBlock, cursorMode, cursorRef, true)}
         </p>
       );
 

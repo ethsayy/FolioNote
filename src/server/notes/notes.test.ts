@@ -7,6 +7,7 @@ import JSZip from 'jszip';
 import {
   collectAllSourceRefs,
   extractPlainTextFromTiptap,
+  parseInlineMarkdownToTiptap,
   studyNoteToTiptapDoc,
 } from '../../shared/noteFormat';
 import type { StudyNote, TiptapDoc } from '../../shared/schemas';
@@ -17,13 +18,21 @@ import {
   cleanWikimediaThumbnailUrl,
   selectBestWikipediaCandidate,
 } from '../ai/imageResolver';
-import { normalizeRawStudyNoteResponse } from '../ai/noteGenerator';
+import {
+  buildSystemInstruction,
+  normalizeRawStudyNoteResponse,
+} from '../ai/noteGenerator';
 import { buildSourceChunks } from '../ai/sourceChunker';
 import { LocalDevAuthRepository } from '../db/localDevRepo';
 import { LocalDevNotesRepository } from '../db/notesRepo';
 import { LocalDevWorkspaceRepository } from '../db/workspaceRepo';
 import { loadServerConfig } from '../env';
 import { generateDocxBufferFromNote, sanitizeDocxFilename } from '../export/docxGenerator';
+import {
+  DEFAULT_STUDY_NOTES_BOLD_KEYWORDS_RULE,
+  DEFAULT_STUDY_NOTES_EXHAUSTIVE_RULE,
+  DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE,
+} from '../formatting/builtinReferences';
 
 const SAMPLE_STUDY_NOTE: StudyNote = {
   version: 1,
@@ -1110,3 +1119,124 @@ test('POST /api/notes/generate forwards includeImages toggle and persists allowl
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('parseInlineMarkdownToTiptap and studyNoteToTiptapDoc convert **bold** memorization keywords safely', () => {
+  const inline = parseInlineMarkdownToTiptap(
+    'Anaerobic **breakdown** of **glucose** yields 2 * 1 = 2 **pyruvate** (unclosed **safe'
+  );
+  const boldTexts = inline
+    .filter((n) => n.marks?.some((m) => m.type === 'bold'))
+    .map((n) => n.text);
+  assert.deepEqual(boldTexts, ['breakdown', 'glucose', 'pyruvate']);
+  assert.ok(inline.some((n) => !n.marks && n.text?.includes('2 * 1 = 2')));
+  assert.ok(inline.some((n) => !n.marks && n.text?.includes('**safe')));
+
+  const noteWithKeywords: StudyNote = {
+    version: 1,
+    title: 'Cell Energetics',
+    subject: 'Biology',
+    sections: [
+      {
+        heading: '**Core Pathways**',
+        level: 1,
+        blocks: [
+          {
+            type: 'definition',
+            term: '**ATP Synthase**',
+            explanation:
+              'Enzyme complex that uses a **proton gradient** across the **inner mitochondrial membrane** to synthesize **ATP**.',
+          },
+          {
+            type: 'bulletList',
+            items: ['Requires **oxygen** as the **final electron acceptor**'],
+          },
+        ],
+      },
+    ],
+    summary: 'Cellular energy relies on **chemiosmosis**.',
+    reviewPoints: ['Memorize **ATP Synthase** location'],
+  };
+
+  const doc = studyNoteToTiptapDoc(noteWithKeywords);
+  const sectionHeading = doc.content.find((n) => n.type === 'heading' && n.attrs?.level === 2);
+  assert.equal(sectionHeading?.content?.[0]?.text, 'Core Pathways');
+
+  const defPara = doc.content.find(
+    (n) => n.type === 'paragraph' && n.content?.[0]?.text === 'ATP Synthase: '
+  );
+  assert.ok(defPara);
+  assert.deepEqual(defPara.content?.[0]?.marks, [{ type: 'bold' }]);
+  const defBoldKeywords = (defPara.content ?? [])
+    .slice(1)
+    .filter((n) => n.marks?.some((m) => m.type === 'bold'))
+    .map((n) => n.text);
+  assert.deepEqual(defBoldKeywords, [
+    'proton gradient',
+    'inner mitochondrial membrane',
+    'ATP',
+  ]);
+  assert.equal(extractPlainTextFromTiptap(doc).includes('**'), false);
+});
+
+test('Default Study Notes enforces exhaustive terms, bold keywords, and 11pt bold DOCX keyword runs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-default-rules-'));
+  try {
+    const wsRepo = new LocalDevWorkspaceRepository(path.join(tmpDir, 'ws'));
+    const builtin = await wsRepo.getBuiltinFormattingProfile();
+    assert.ok(builtin.profileJson.formattingRules.includes(DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE));
+    assert.ok(builtin.profileJson.formattingRules.includes(DEFAULT_STUDY_NOTES_EXHAUSTIVE_RULE));
+    assert.ok(builtin.profileJson.formattingRules.includes(DEFAULT_STUDY_NOTES_BOLD_KEYWORDS_RULE));
+
+    const sysDefault = buildSystemInstruction({
+      formattingProfile: builtin.profileJson,
+      translateToEnglish: false,
+      includeImages: false,
+    });
+    assert.match(sysDefault, /EXHAUSTIVE TERM COVERAGE RULE/i);
+    assert.match(sysDefault, /EVERY SINGLE term/i);
+    assert.match(sysDefault, /STRICT BOLDED KEYWORDS RULE/i);
+    assert.match(sysDefault, /\*\*double asterisks\*\*/i);
+
+    const sysCustom = buildSystemInstruction({
+      formattingProfile: { ...builtin.profileJson, name: 'Cornell Custom' },
+      translateToEnglish: false,
+      includeImages: false,
+    });
+    assert.doesNotMatch(sysCustom, /DEFAULT TYPOGRAPHY STRUCTURE RULE/);
+
+    const boldKeywordNote: StudyNote = {
+      version: 1,
+      title: 'Membrane Transport',
+      sections: [
+        {
+          heading: 'Passive Transport',
+          level: 1,
+          blocks: [
+            {
+              type: 'definition',
+              term: 'Osmosis',
+              explanation: 'Movement of **water molecules** across a **selectively permeable membrane**.',
+            },
+          ],
+        },
+      ],
+    };
+
+    const editorJson = studyNoteToTiptapDoc(boldKeywordNote);
+    const docxBuffer = await generateDocxBufferFromNote({
+      title: boldKeywordNote.title,
+      editorJson,
+      formattingProfileName: 'Default Study Notes',
+    });
+
+    const zip = await JSZip.loadAsync(docxBuffer);
+    const docXml = await zip.file('word/document.xml')?.async('string');
+    assert.ok(docXml);
+    // Term "Osmosis: " stays 12pt (24 half-points) and bold; keyword "water molecules" is 11pt (22 half-points) and bold
+    assert.match(docXml, /w:sz w:val="24"[^>]*\/>.*?Osmosis:/s);
+    assert.match(docXml, /<w:b\/>.*?w:sz w:val="22".*?water molecules/s);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

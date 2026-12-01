@@ -11,6 +11,116 @@ function textNode(text: string, marks?: TiptapNode['marks']): TiptapNode {
   return marks && marks.length > 0 ? { type: 'text', text, marks } : { type: 'text', text };
 }
 
+export function stripInlineMarkdownMarkers(raw: string): string {
+  return raw
+    .replace(/\*\*\*([^*\n]+?)\*\*\*/g, '$1')
+    .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
+    .replace(/`([^`\n]+?)`/g, '$1')
+    .trim();
+}
+
+export function parseInlineMarkdownToTiptap(rawText: string): TiptapNode[] {
+  const input = rawText ?? '';
+  if (!input) {
+    return [];
+  }
+
+  const nodes: TiptapNode[] = [];
+  let plainBuffer = '';
+
+  const flushPlain = () => {
+    if (!plainBuffer) return;
+    const prev = nodes[nodes.length - 1];
+    if (prev && (!prev.marks || prev.marks.length === 0) && typeof prev.text === 'string') {
+      prev.text += plainBuffer;
+    } else {
+      nodes.push(textNode(plainBuffer));
+    }
+    plainBuffer = '';
+  };
+
+  let i = 0;
+  while (i < input.length) {
+    // 1. Bold + italic ***...***
+    if (input.startsWith('***', i)) {
+      const closeIdx = input.indexOf('***', i + 3);
+      if (closeIdx > i + 3) {
+        const inner = input.slice(i + 3, closeIdx);
+        if (inner.trim().length > 0 && !inner.includes('\n\n')) {
+          flushPlain();
+          nodes.push(textNode(inner, [{ type: 'bold' }, { type: 'italic' }]));
+          i = closeIdx + 3;
+          continue;
+        }
+      }
+    }
+
+    // 2. Bold **...**
+    if (input.startsWith('**', i)) {
+      const closeIdx = input.indexOf('**', i + 2);
+      if (closeIdx > i + 2) {
+        const inner = input.slice(i + 2, closeIdx);
+        if (inner.trim().length > 0 && !inner.includes('\n\n')) {
+          flushPlain();
+          nodes.push(textNode(inner, [{ type: 'bold' }]));
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+    }
+
+    // 3. Inline code `...`
+    if (input[i] === '`') {
+      const closeIdx = input.indexOf('`', i + 1);
+      if (closeIdx > i + 1) {
+        const inner = input.slice(i + 1, closeIdx);
+        if (inner.trim().length > 0 && !inner.includes('\n')) {
+          flushPlain();
+          nodes.push(textNode(inner, [{ type: 'code' }]));
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+    }
+
+    // 4. Italic *...* (avoid math like "2 * 3" by requiring non-whitespace edge characters)
+    if (
+      input[i] === '*' &&
+      input[i + 1] !== '*' &&
+      i + 1 < input.length &&
+      !/\s/.test(input[i + 1])
+    ) {
+      let closeIdx = input.indexOf('*', i + 1);
+      while (closeIdx !== -1) {
+        const nextChar = input[closeIdx + 1];
+        const prevChar = input[closeIdx - 1];
+        const span = input.slice(i + 1, closeIdx);
+        if (span.includes('\n')) {
+          closeIdx = -1;
+          break;
+        }
+        if (nextChar !== '*' && prevChar && !/\s/.test(prevChar) && span.trim().length > 0) {
+          break;
+        }
+        closeIdx = input.indexOf('*', closeIdx + 1);
+      }
+      if (closeIdx > i + 1) {
+        const inner = input.slice(i + 1, closeIdx);
+        flushPlain();
+        nodes.push(textNode(inner, [{ type: 'italic' }]));
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+
+    plainBuffer += input[i];
+    i += 1;
+  }
+
+  flushPlain();
+  return nodes;
+}
+
 function paragraphNode(content: TiptapNode[]): TiptapNode {
   return {
     type: 'paragraph',
@@ -19,24 +129,25 @@ function paragraphNode(content: TiptapNode[]): TiptapNode {
 }
 
 function headingNode(level: 1 | 2 | 3, text: string): TiptapNode {
+  const clean = stripInlineMarkdownMarkers(text) || text;
   return {
     type: 'heading',
     attrs: { level },
-    content: [textNode(text)],
+    content: [textNode(clean)],
   };
 }
 
 function listItemNode(text: string): TiptapNode {
   return {
     type: 'listItem',
-    content: [paragraphNode([textNode(text)])],
+    content: [paragraphNode(parseInlineMarkdownToTiptap(text))],
   };
 }
 
 function blockToTiptapNodes(block: StudyNoteBlock): TiptapNode[] {
   switch (block.type) {
     case 'paragraph':
-      return [paragraphNode([textNode(block.text)])];
+      return [paragraphNode(parseInlineMarkdownToTiptap(block.text))];
 
     case 'bulletList':
       return [
@@ -54,26 +165,30 @@ function blockToTiptapNodes(block: StudyNoteBlock): TiptapNode[] {
         },
       ];
 
-    case 'definition':
+    case 'definition': {
+      const cleanTerm = stripInlineMarkdownMarkers(block.term) || block.term.trim();
       return [
         paragraphNode([
-          textNode(`${block.term}: `, [{ type: 'bold' }]),
-          textNode(block.explanation),
+          textNode(`${cleanTerm}: `, [{ type: 'bold' }]),
+          ...parseInlineMarkdownToTiptap(block.explanation),
         ]),
       ];
+    }
 
-    case 'callout':
+    case 'callout': {
+      const cleanLabel = stripInlineMarkdownMarkers(block.label) || block.label.trim();
       return [
         {
           type: 'blockquote',
           content: [
             paragraphNode([
-              textNode(`${block.label}: `, [{ type: 'bold' }]),
-              textNode(block.text),
+              textNode(`${cleanLabel}: `, [{ type: 'bold' }]),
+              ...parseInlineMarkdownToTiptap(block.text),
             ]),
           ],
         },
       ];
+    }
 
     case 'table': {
       const colCount = Math.max(1, block.headers.length);
@@ -81,7 +196,11 @@ function blockToTiptapNodes(block: StudyNoteBlock): TiptapNode[] {
         type: 'tableRow',
         content: block.headers.slice(0, colCount).map((header) => ({
           type: 'tableHeader',
-          content: [paragraphNode([textNode(header, [{ type: 'bold' }])])],
+          content: [
+            paragraphNode([
+              textNode(stripInlineMarkdownMarkers(header) || header, [{ type: 'bold' }]),
+            ]),
+          ],
         })),
       };
 
@@ -91,7 +210,9 @@ function blockToTiptapNodes(block: StudyNoteBlock): TiptapNode[] {
           type: 'tableRow',
           content: padded.map((cell) => ({
             type: 'tableCell',
-            content: [paragraphNode([textNode(cell || '—')])],
+            content: [
+              paragraphNode(cell.trim() ? parseInlineMarkdownToTiptap(cell) : [textNode('—')]),
+            ],
           })),
         };
       });
@@ -138,7 +259,7 @@ export function studyNoteToTiptapDoc(note: StudyNote): TiptapDoc {
 
   if (note.summary) {
     content.push(headingNode(2, 'Summary'));
-    content.push(paragraphNode([textNode(note.summary)]));
+    content.push(paragraphNode(parseInlineMarkdownToTiptap(note.summary)));
   }
 
   if (note.reviewPoints && note.reviewPoints.length > 0) {

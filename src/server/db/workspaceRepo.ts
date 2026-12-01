@@ -10,7 +10,10 @@ import type {
   UploadPurpose,
 } from '../../shared/schemas';
 import { getServerConfig } from '../env';
-import { createPendingBuiltinProfileJson } from '../formatting/builtinReferences';
+import {
+  applyDefaultStudyNotesRules,
+  createPendingBuiltinProfileJson,
+} from '../formatting/builtinReferences';
 import { resolveLocalDevBaseDir } from './localDevDir';
 import { purgeSupabaseBucketPrefix } from './supabaseStorageCleanup';
 
@@ -369,6 +372,7 @@ export class LocalDevWorkspaceRepository implements WorkspaceRepository {
     if (existing) {
       return {
         ...existing,
+        profileJson: applyDefaultStudyNotesRules(existing.profileJson),
         files: [],
       };
     }
@@ -394,6 +398,7 @@ export class LocalDevWorkspaceRepository implements WorkspaceRepository {
     referenceStatuses: BuiltinReferenceStatus[];
   }): Promise<FormattingProfileRecord> {
     const now = new Date().toISOString();
+    const normalizedProfileJson = applyDefaultStudyNotesRules(input.profileJson);
     let existing = this.data.formattingProfiles.find((p) => p.isBuiltin);
     if (!existing) {
       existing = {
@@ -401,14 +406,14 @@ export class LocalDevWorkspaceRepository implements WorkspaceRepository {
         userId: null,
         name: 'Default Study Notes',
         isBuiltin: true,
-        profileJson: input.profileJson,
+        profileJson: normalizedProfileJson,
         referenceStatuses: input.referenceStatuses,
         createdAt: now,
         updatedAt: now,
       };
       this.data.formattingProfiles.push(existing);
     } else {
-      existing.profileJson = input.profileJson;
+      existing.profileJson = normalizedProfileJson;
       existing.referenceStatuses = input.referenceStatuses;
       existing.updatedAt = now;
     }
@@ -827,7 +832,7 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
       userId: data.user_id,
       name: data.name,
       isBuiltin: true,
-      profileJson: data.profile_json as FormattingProfileJson,
+      profileJson: applyDefaultStudyNotesRules(data.profile_json as FormattingProfileJson),
       referenceStatuses: Array.isArray(data.reference_statuses_json)
         ? (data.reference_statuses_json as BuiltinReferenceStatus[])
         : [],
@@ -841,6 +846,7 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
     profileJson: FormattingProfileJson;
     referenceStatuses: BuiltinReferenceStatus[];
   }): Promise<FormattingProfileRecord> {
+    const normalizedProfileJson = applyDefaultStudyNotesRules(input.profileJson);
     const { data: existing } = await this.client
       .from('formatting_profiles')
       .select('id')
@@ -852,7 +858,7 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
         .from('formatting_profiles')
         .update({
           name: 'Default Study Notes',
-          profile_json: input.profileJson,
+          profile_json: normalizedProfileJson,
           reference_statuses_json: input.referenceStatuses,
         })
         .eq('id', existing.id)
@@ -867,7 +873,7 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
         userId: data.user_id,
         name: data.name,
         isBuiltin: true,
-        profileJson: data.profile_json as FormattingProfileJson,
+        profileJson: applyDefaultStudyNotesRules(data.profile_json as FormattingProfileJson),
         referenceStatuses: (data.reference_statuses_json as BuiltinReferenceStatus[]) ?? [],
         files: [],
         createdAt: data.created_at,
@@ -881,7 +887,7 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
         user_id: null,
         name: 'Default Study Notes',
         is_builtin: true,
-        profile_json: input.profileJson,
+        profile_json: normalizedProfileJson,
         reference_statuses_json: input.referenceStatuses,
       })
       .select('id, user_id, name, profile_json, is_builtin, reference_statuses_json, created_at, updated_at')

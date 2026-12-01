@@ -274,6 +274,13 @@
 }
 
 .note-default-typography th,
+.note-default-typography .note-term,
+.note-default-typography .ProseMirror th {
+  font-family: var(--font-note-default);
+  font-size: 12pt;
+  font-weight: 700;
+}
+
 .note-default-typography p strong,
 .note-default-typography li strong,
 .note-default-typography blockquote strong,
@@ -282,7 +289,6 @@
 .note-default-typography li b,
 .note-default-typography blockquote b,
 .note-default-typography td b,
-.note-default-typography .ProseMirror th,
 .note-default-typography .ProseMirror p strong,
 .note-default-typography .ProseMirror li strong,
 .note-default-typography .ProseMirror blockquote strong,
@@ -292,8 +298,12 @@
 .note-default-typography .ProseMirror blockquote b,
 .note-default-typography .ProseMirror td b {
   font-family: var(--font-note-default);
-  font-size: 12pt;
+  font-size: 11pt;
   font-weight: 700;
+}
+
+.note-default-typography p strong.note-term {
+  font-size: 12pt;
 }
 
 .note-default-typography h1 strong,

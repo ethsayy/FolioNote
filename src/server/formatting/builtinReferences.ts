@@ -218,12 +218,41 @@ export interface BuiltinImportResult {
 export const DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE =
   'Strictly use Century Gothic font: 14pt for headers, 12pt for terms, and 11pt for descriptions';
 
-export function createPendingBuiltinProfileJson(detailNote: string): FormattingProfileJson {
+export const DEFAULT_STUDY_NOTES_EXHAUSTIVE_RULE =
+  'Exhaustive term coverage: define every term, concept, and vocabulary item in the source without omitting minor items';
+
+export const DEFAULT_STUDY_NOTES_BOLD_KEYWORDS_RULE =
+  'Strictly bold core memorization keywords inside concise, clutter-free descriptions for rapid recall';
+
+export const DEFAULT_STUDY_NOTES_DEFINITIONS_STYLE =
+  'Every term at 12pt bold followed by a concise, clutter-free 11pt description with core keywords strictly bolded';
+
+export function applyDefaultStudyNotesRules(profile: FormattingProfileJson): FormattingProfileJson {
+  const coreRules = [
+    DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE,
+    DEFAULT_STUDY_NOTES_EXHAUSTIVE_RULE,
+    DEFAULT_STUDY_NOTES_BOLD_KEYWORDS_RULE,
+  ];
+  const coreSet = new Set(coreRules);
+  const mergedRules = [
+    ...coreRules,
+    ...profile.formattingRules.filter((r) => !coreSet.has(r)),
+  ].slice(0, 15);
+
   return {
+    ...profile,
+    name: 'Default Study Notes',
+    definitions: DEFAULT_STUDY_NOTES_DEFINITIONS_STYLE,
+    formattingRules: mergedRules,
+  };
+}
+
+export function createPendingBuiltinProfileJson(detailNote: string): FormattingProfileJson {
+  return applyDefaultStudyNotesRules({
     name: 'Default Study Notes',
     headingHierarchy: ['Title', 'Main Topic', 'Subtopic'],
     organization: detailNote,
-    definitions: 'Key terms at 12pt bold followed by 11pt descriptions in Century Gothic',
+    definitions: DEFAULT_STUDY_NOTES_DEFINITIONS_STYLE,
     lists: ['bulleted'],
     examples: true,
     tables: 'Unverified — awaiting complete reference analysis',
@@ -231,10 +260,12 @@ export function createPendingBuiltinProfileJson(detailNote: string): FormattingP
     tone: 'clear, student-friendly, academically accurate',
     formattingRules: [
       DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE,
+      DEFAULT_STUDY_NOTES_EXHAUSTIVE_RULE,
+      DEFAULT_STUDY_NOTES_BOLD_KEYWORDS_RULE,
       'Do not fabricate formatting traits from unanalyzed documents',
       'Inspect or run built-in reference import when online and GEMINI_API_KEY is configured',
     ],
-  };
+  });
 }
 
 export async function runBuiltinReferenceImport(): Promise<BuiltinImportResult> {
@@ -340,15 +371,7 @@ export async function runBuiltinReferenceImport(): Promise<BuiltinImportResult> 
       referenceNote: scopeNote,
     });
 
-    const enrichedProfile: FormattingProfileJson = {
-      ...aiProfile,
-      formattingRules: [
-        DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE,
-        ...aiProfile.formattingRules.filter(
-          (r) => r !== DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE
-        ),
-      ].slice(0, 15),
-    };
+    const enrichedProfile = applyDefaultStudyNotesRules(aiProfile);
 
     return {
       statuses,

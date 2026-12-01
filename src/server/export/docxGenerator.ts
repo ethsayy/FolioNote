@@ -90,7 +90,7 @@ function tiptapInlineToRuns(
     ];
   }
 
-  return nodes.map((node) => {
+  return nodes.map((node, idx) => {
     if (node.type === 'hardBreak') {
       return new TextRun({ break: 1 });
     }
@@ -101,11 +101,17 @@ function tiptapInlineToRuns(
     const underline = marks.some((m) => m.type === 'underline');
     const code = marks.some((m) => m.type === 'code');
 
+    const isLeadingDefinitionTerm =
+      context === 'default' &&
+      idx === 0 &&
+      bold &&
+      (text.trimEnd().endsWith(':') || nodes.length === 1);
+
     const effectiveSize = code
       ? 20
       : context === 'heading'
         ? typography.headerSize
-        : context === 'tableHeader' || bold
+        : context === 'tableHeader' || isLeadingDefinitionTerm
           ? typography.termSize
           : typography.descriptionSize;
 

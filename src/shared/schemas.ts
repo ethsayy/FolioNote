@@ -262,7 +262,7 @@ export type StudyNoteBlock = z.infer<typeof studyNoteBlockSchema>;
 export const studyNoteSectionSchema = z.object({
   heading: z.string().trim().min(1).max(240),
   level: z.union([z.literal(1), z.literal(2), z.literal(3)]),
-  blocks: z.array(studyNoteBlockSchema).min(1).max(60),
+  blocks: z.array(studyNoteBlockSchema).min(1).max(150),
   sourceRefs: z.array(studyNoteSourceRefSchema).max(30).optional(),
 });
 
@@ -272,9 +272,9 @@ export const studyNoteSchema = z.object({
   version: z.literal(1).default(1),
   title: z.string().trim().min(1).max(180),
   subject: z.string().trim().max(120).optional(),
-  sections: z.array(studyNoteSectionSchema).min(1).max(80),
+  sections: z.array(studyNoteSectionSchema).min(1).max(120),
   summary: z.string().trim().max(6_000).optional(),
-  reviewPoints: z.array(z.string().trim().min(1).max(1_000)).max(30).optional(),
+  reviewPoints: z.array(z.string().trim().min(1).max(1_000)).max(40).optional(),
 });
 
 export type StudyNote = z.infer<typeof studyNoteSchema>;
