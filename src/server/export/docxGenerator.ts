@@ -302,7 +302,7 @@ function inspectRasterImage(
   return null;
 }
 
-function fitDimensions(width: number, height: number, maxW = 460, maxH = 340) {
+function fitDimensions(width: number, height: number, maxW = 380, maxH = 260) {
   const scale = Math.min(1, maxW / Math.max(1, width), maxH / Math.max(1, height));
   return {
     width: Math.max(40, Math.round(width * scale)),
@@ -310,7 +310,10 @@ function fitDimensions(width: number, height: number, maxW = 460, maxH = 340) {
   };
 }
 
-async function buildImageParagraphs(node: TiptapNode): Promise<Paragraph[]> {
+async function buildImageParagraphs(
+  node: TiptapNode,
+  resolveImageBytes?: (src: string) => Promise<Buffer | null>
+): Promise<Paragraph[]> {
   const src = typeof node.attrs?.src === 'string' ? node.attrs.src : '';
   const alt = typeof node.attrs?.alt === 'string' ? node.attrs.alt : 'Topic reference image';
   const caption = typeof node.attrs?.caption === 'string' ? node.attrs.caption.trim() : '';
@@ -338,20 +341,31 @@ async function buildImageParagraphs(node: TiptapNode): Promise<Paragraph[]> {
   }
 
   try {
-    const res = await fetch(src, {
-      method: 'GET',
-      signal: AbortSignal.timeout(5_000),
-      headers: {
-        'User-Agent': 'FolioNote/1.0 (educational-study-notes)',
-      },
-    });
-    if (!res.ok) return fallbackParagraph();
+    let buf: Buffer | null = null;
+    if (src.startsWith('/api/')) {
+      if (!resolveImageBytes) {
+        return fallbackParagraph();
+      }
+      buf = await resolveImageBytes(src);
+      if (!buf || buf.length === 0 || buf.length > MAX_DOCX_IMAGE_BYTES) {
+        return fallbackParagraph();
+      }
+    } else {
+      const res = await fetch(src, {
+        method: 'GET',
+        signal: AbortSignal.timeout(5_000),
+        headers: {
+          'User-Agent': 'FolioNote/1.0 (educational-study-notes)',
+        },
+      });
+      if (!res.ok) return fallbackParagraph();
 
-    const lenHeader = Number(res.headers.get('content-length') ?? 0);
-    if (lenHeader > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
+      const lenHeader = Number(res.headers.get('content-length') ?? 0);
+      if (lenHeader > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
 
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length === 0 || buf.length > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
+      buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0 || buf.length > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
+    }
 
     const meta = inspectRasterImage(buf);
     if (!meta) return fallbackParagraph();
@@ -396,7 +410,8 @@ async function buildImageParagraphs(node: TiptapNode): Promise<Paragraph[]> {
 
 async function tiptapDocToDocxChildren(
   doc: TiptapDoc,
-  typography: DocxTypographyOptions
+  typography: DocxTypographyOptions,
+  resolveImageBytes?: (src: string) => Promise<Buffer | null>
 ): Promise<Array<Paragraph | Table>> {
   const children: Array<Paragraph | Table> = [];
   const nodes = Array.isArray(doc.content) ? doc.content : [];
@@ -496,7 +511,7 @@ async function tiptapDocToDocxChildren(
         break;
 
       case 'image':
-        children.push(...(await buildImageParagraphs(node)));
+        children.push(...(await buildImageParagraphs(node, resolveImageBytes)));
         break;
 
       case 'table':
@@ -520,6 +535,7 @@ export async function generateDocxBufferFromNote(input: {
   formattingProfileName?: string;
   sourceRefs?: NoteSourceRefEntry[];
   translatedToEnglish?: boolean;
+  resolveImageBytes?: (src: string) => Promise<Buffer | null>;
 }): Promise<Buffer> {
   const useDefaultStyle =
     !input.formattingProfileName || input.formattingProfileName === 'Default Study Notes';
@@ -551,7 +567,9 @@ export async function generateDocxBufferFromNote(input: {
     );
   }
 
-  children.push(...(await tiptapDocToDocxChildren(input.editorJson, typography)));
+  children.push(
+    ...(await tiptapDocToDocxChildren(input.editorJson, typography, input.resolveImageBytes))
+  );
 
   const refs = input.sourceRefs ?? [];
   if (refs.length > 0) {

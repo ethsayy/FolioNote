@@ -28,24 +28,24 @@ function SafeNoteImage({
 
   if (failed) {
     return caption ? (
-      <p className="mt-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-4 py-2.5 text-xs italic text-[var(--text-secondary)]">
+      <p className="mt-2.5 mb-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-3.5 py-2 text-xs italic text-[var(--text-secondary)]">
         Reference figure: {caption}
       </p>
     ) : null;
   }
 
   return (
-    <figure className="mt-4 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+    <figure className="mt-2.5 mb-2 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5">
       <img
         src={src}
         alt={alt}
         loading="lazy"
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
-        className="mx-auto max-h-80 w-auto max-w-full rounded-lg object-contain"
+        className="mx-auto max-h-64 w-auto max-w-full rounded-lg object-contain"
       />
       {caption ? (
-        <figcaption className="mt-2 text-center text-xs leading-relaxed text-[var(--text-secondary)]">
+        <figcaption className="mt-1.5 text-center text-xs leading-relaxed text-[var(--text-secondary)]">
           {caption}
         </figcaption>
       ) : null}

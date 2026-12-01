@@ -389,3 +389,109 @@ test('Two-user isolation: upload parse, custom profile CRUD, and 11-file cap enf
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('DOCX and PPTX parsers extract >=4 embedded raster images inline at document order', async () => {
+  const { encodeRawPixelsToPng, validateAssetFileName } = await import('./embeddedImages');
+
+  assert.equal(validateAssetFileName('img_1.png'), 'img_1.png');
+  assert.equal(validateAssetFileName('img_src1_4.jpg'), 'img_src1_4.jpg');
+  assert.equal(validateAssetFileName('../img_1.png'), null);
+  assert.equal(validateAssetFileName('sub/img_1.png'), null);
+  assert.equal(validateAssetFileName('evil.svg'), null);
+
+  const makePng = (r: number, g: number, b: number) => {
+    const width = 24;
+    const height = 24;
+    const data = new Uint8Array(width * height * 3);
+    for (let i = 0; i < width * height; i += 1) {
+      data[i * 3] = r;
+      data[i * 3 + 1] = g;
+      data[i * 3 + 2] = b;
+    }
+    const buf = encodeRawPixelsToPng({ width, height, channels: 3, data });
+    assert.ok(buf);
+    return buf;
+  };
+
+  const docxZip = new JSZip();
+  docxZip.file(
+    '[Content_Types].xml',
+    '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>'
+  );
+  docxZip.file(
+    'word/_rels/document.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image2.png"/>
+      <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image3.png"/>
+      <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image4.png"/>
+    </Relationships>`
+  );
+  docxZip.file('word/media/image1.png', makePng(220, 40, 40));
+  docxZip.file('word/media/image2.png', makePng(40, 220, 40));
+  docxZip.file('word/media/image3.png', makePng(40, 40, 220));
+  docxZip.file('word/media/image4.png', makePng(220, 220, 40));
+  docxZip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
+      <w:body>
+        <w:p><w:r><w:t>Term 1: Servo Motor</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Servo Diagram"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+        <w:p><w:r><w:t>Term 2: Ultrasonic Sensor</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="2" name="Ultrasonic Pinout"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId2"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+        <w:tbl>
+          <w:tr>
+            <w:tc><w:p><w:r><w:t>Term 3: LiDAR</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:drawing><wp:inline><wp:docPr id="3" name="LiDAR Scanner"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId3"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:tc>
+          </w:tr>
+          <w:tr>
+            <w:tc><w:p><w:r><w:t>Term 4: IMU</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:drawing><wp:inline><wp:docPr id="4" name="IMU Axes"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId4"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:tc>
+          </w:tr>
+        </w:tbl>
+      </w:body>
+    </w:document>`
+  );
+
+  const docxBuf = await docxZip.generateAsync({ type: 'nodebuffer' });
+  const parsedDocx = await parseDocumentBuffer({ buffer: docxBuf, fileName: 'robotics.docx' });
+  assert.equal(parsedDocx.extractedImages.length, 4);
+  assert.equal(parsedDocx.stats.embeddedImageCount, 4);
+  assert.match(parsedDocx.text, /\[Embedded Image: img_1\.png/);
+  assert.match(parsedDocx.text, /\[Embedded Image: img_3\.png/);
+  assert.match(parsedDocx.text, /\[Embedded Image: img_4\.png/);
+  assert.ok(
+    parsedDocx.text.indexOf('Term 1: Servo Motor') < parsedDocx.text.indexOf('img_1.png') &&
+      parsedDocx.text.indexOf('img_1.png') < parsedDocx.text.indexOf('Term 2: Ultrasonic Sensor')
+  );
+
+  // PPTX multi-slide embedded images
+  const pptxZip = new JSZip();
+  pptxZip.file('ppt/media/image1.png', makePng(10, 100, 200));
+  pptxZip.file('ppt/media/image2.png', makePng(200, 100, 10));
+  pptxZip.file(
+    'ppt/slides/_rels/slide1.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>`
+  );
+  pptxZip.file(
+    'ppt/slides/_rels/slide2.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image2.png"/></Relationships>`
+  );
+  pptxZip.file(
+    'ppt/slides/slide1.xml',
+    `<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Actuators</a:t></a:r></a:p></p:txBody></p:sp><p:pic><p:nvPicPr><p:cNvPr id="2" name="Motor Photo"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId1"/></p:blipFill></p:pic></p:spTree></p:cSld></p:sld>`
+  );
+  pptxZip.file(
+    'ppt/slides/slide2.xml',
+    `<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Controllers</a:t></a:r></a:p></p:txBody></p:sp><p:pic><p:nvPicPr><p:cNvPr id="3" name="PID Loop"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId1"/></p:blipFill></p:pic></p:spTree></p:cSld></p:sld>`
+  );
+  const pptxBuf = await pptxZip.generateAsync({ type: 'nodebuffer' });
+  const parsedPptx = await parseDocumentBuffer({ buffer: pptxBuf, fileName: 'robotics-slides.pptx' });
+  assert.equal(parsedPptx.extractedImages.length, 2);
+  assert.match(parsedPptx.text, /\[Embedded Image: img_1\.png \(Motor Photo\)\]/);
+  assert.match(parsedPptx.text, /\[Embedded Image: img_2\.png \(PID Loop\)\]/);
+});
+

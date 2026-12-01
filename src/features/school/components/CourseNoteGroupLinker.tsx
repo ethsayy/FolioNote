@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, Link2, NotebookText, Unlink } from 'lucide-react';
+import { invalidateWorkspaceCache } from '../../../lib/workspaceCache';
 import { Button } from '../../../components/ui/Button';
 import { Card, CardDescription, CardTitle } from '../../../components/ui/Card';
 import {
@@ -87,6 +88,8 @@ export function CourseNoteGroupLinker({
       const res = await linkCourseNoteGroup(courseId, selectedGroupId);
       setLinkedGroups(res.linkedGroups);
       onLinksChanged?.(res.linkedGroups);
+      invalidateWorkspaceCache('notes-library:school-links');
+      invalidateWorkspaceCache('school:courses');
       const linkedName =
         res.link?.groupName ??
         allGroups.find((g) => g.id === selectedGroupId)?.name ??
@@ -107,6 +110,8 @@ export function CourseNoteGroupLinker({
       const res = await unlinkCourseNoteGroup(courseId, link.groupId);
       setLinkedGroups(res.linkedGroups);
       onLinksChanged?.(res.linkedGroups);
+      invalidateWorkspaceCache('notes-library:school-links');
+      invalidateWorkspaceCache('school:courses');
       setNotice(
         `Unlinked "${link.groupName}" from ${courseName}. Your study group and notes remain untouched in Notes.`
       );

@@ -15,6 +15,11 @@ import {
 import { apiRequest } from '../lib/api';
 import { uploadAndParseFile } from '../lib/uploadClient';
 import {
+  getWorkspaceCache,
+  invalidateWorkspaceCache,
+  setWorkspaceCache,
+} from '../lib/workspaceCache';
+import {
   FORMATTING_ALLOWED_EXTENSIONS,
   formatFileSize,
   MAX_FORMATTING_FILES_PER_PROFILE,
@@ -74,9 +79,14 @@ function createManualTemplate(
 }
 
 export function FormattingPage() {
-  const [builtinProfile, setBuiltinProfile] = useState<FormattingProfileRecord | null>(null);
-  const [customProfiles, setCustomProfiles] = useState<FormattingProfileRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const cachedProfiles = getWorkspaceCache<ProfilesResponse>('formatting:profiles');
+  const [builtinProfile, setBuiltinProfile] = useState<FormattingProfileRecord | null>(
+    () => cachedProfiles?.builtinProfile ?? null
+  );
+  const [customProfiles, setCustomProfiles] = useState<FormattingProfileRecord[]>(
+    () => cachedProfiles?.customProfiles ?? []
+  );
+  const [loading, setLoading] = useState(() => !cachedProfiles);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [importingBuiltin, setImportingBuiltin] = useState(false);
@@ -103,12 +113,13 @@ export function FormattingPage() {
   const [deleting, setDeleting] = useState(false);
 
   const loadProfiles = async () => {
-    setLoading(true);
     setLoadError(null);
     try {
       const data = await apiRequest<ProfilesResponse>('/api/formatting/profiles');
       setBuiltinProfile(data.builtinProfile);
       setCustomProfiles(data.customProfiles);
+      setWorkspaceCache('formatting:profiles', data);
+      setWorkspaceCache('home:profiles', [data.builtinProfile, ...data.customProfiles]);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed to load formatting profiles.');
     } finally {
@@ -128,6 +139,11 @@ export function FormattingPage() {
         method: 'POST',
       });
       setBuiltinProfile(result.builtinProfile);
+      setWorkspaceCache('formatting:profiles', {
+        builtinProfile: result.builtinProfile,
+        customProfiles,
+      });
+      invalidateWorkspaceCache('home:profiles');
       setBuiltinBanner(result.summary.analysisMessage);
       setShowAllRefs(true);
     } catch (err) {
@@ -295,9 +311,14 @@ export function FormattingPage() {
           }
         );
 
-        setCustomProfiles((prev) =>
-          prev.map((p) => (p.id === updated.profile.id ? updated.profile : p))
-        );
+        setCustomProfiles((prev) => {
+          const next = prev.map((p) => (p.id === updated.profile.id ? updated.profile : p));
+          if (builtinProfile) {
+            setWorkspaceCache('formatting:profiles', { builtinProfile, customProfiles: next });
+          }
+          invalidateWorkspaceCache('home:profiles');
+          return next;
+        });
       } else {
         const ids =
           uploadedIds.length === referenceFiles.length && uploadedIds.length > 0
@@ -322,7 +343,14 @@ export function FormattingPage() {
           }
         );
 
-        setCustomProfiles((prev) => [created.profile, ...prev]);
+        setCustomProfiles((prev) => {
+          const next = [created.profile, ...prev];
+          if (builtinProfile) {
+            setWorkspaceCache('formatting:profiles', { builtinProfile, customProfiles: next });
+          }
+          invalidateWorkspaceCache('home:profiles');
+          return next;
+        });
       }
 
       setDialogOpen(false);
@@ -340,7 +368,14 @@ export function FormattingPage() {
       await apiRequest(`/api/formatting/profiles/${deleteTarget.id}`, {
         method: 'DELETE',
       });
-      setCustomProfiles((prev) => prev.filter((p) => p.id !== deleteTarget.id));
+      setCustomProfiles((prev) => {
+        const next = prev.filter((p) => p.id !== deleteTarget.id);
+        if (builtinProfile) {
+          setWorkspaceCache('formatting:profiles', { builtinProfile, customProfiles: next });
+        }
+        invalidateWorkspaceCache('home:profiles');
+        return next;
+      });
       setDeleteTarget(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed to delete profile.');

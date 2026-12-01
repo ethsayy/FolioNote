@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { collectAllSourceRefs, studyNoteToTiptapDoc } from '../../shared/noteFormat';
 import {
@@ -20,6 +21,13 @@ import type { WorkspaceRepository } from '../db/workspaceRepo';
 import type { ServerConfig } from '../env';
 import { generateDocxBufferFromNote, sanitizeDocxFilename } from '../export/docxGenerator';
 import { createRequireAuth } from '../middleware/auth';
+import { mimeTypeFromAssetName, validateAssetFileName } from '../parsers/embeddedImages';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UPLOAD_ASSET_URL_REGEX =
+  /^\/api\/uploads\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/assets\/(img_[a-zA-Z0-9_-]{1,56}\.(?:png|jpg|jpeg|gif|webp))$/i;
+const NOTE_ASSET_URL_REGEX =
+  /^\/api\/notes\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/assets\/(img_[a-zA-Z0-9_-]{1,56}\.(?:png|jpg|jpeg|gif|webp))$/i;
 
 const generateRateLimiter = registerUserRateLimiter(new SlidingWindowRateLimiter(15, 60_000));
 
@@ -135,6 +143,20 @@ export function createNotesRouter(
         rawSort === 'oldest' || rawSort === 'modified' || rawSort === 'alpha'
           ? rawSort
           : 'newest';
+      const includeGroups = req.query.include === 'groups';
+
+      if (includeGroups) {
+        const [notes, groups] = await Promise.all([
+          notesRepo.listNotesForUser(req.auth!.user.id, {
+            search,
+            groupId: rawGroup,
+            sort,
+          }),
+          notesRepo.listGroups(req.auth!.user.id),
+        ]);
+        res.json({ notes, groups });
+        return;
+      }
 
       const notes = await notesRepo.listNotesForUser(req.auth!.user.id, {
         search,
@@ -265,6 +287,20 @@ export function createNotesRouter(
 
       let savedNote = outcome.note;
 
+      const resolveNoteLocalImageBytes = async (src: string): Promise<Buffer | null> => {
+        const match = src.match(NOTE_ASSET_URL_REGEX);
+        if (!match) return null;
+        const [, assetNoteId, rawAssetName] = match;
+        if (assetNoteId !== savedNote.id) return null;
+        const safeName = validateAssetFileName(rawAssetName);
+        if (!safeName) return null;
+        return notesRepo.readNoteAssetBytes({
+          noteId: savedNote.id,
+          userId,
+          fileName: safeName,
+        });
+      };
+
       try {
         const docxBuffer = await generateDocxBufferFromNote({
           title: savedNote.title,
@@ -274,6 +310,7 @@ export function createNotesRouter(
           formattingProfileName: savedNote.formattingProfileName,
           sourceRefs: savedNote.sourceRefs,
           translatedToEnglish: savedNote.translatedToEnglish,
+          resolveImageBytes: resolveNoteLocalImageBytes,
         });
 
         savedNote = await notesRepo.saveDocxExport({
@@ -427,8 +464,57 @@ export function createNotesRouter(
           fileName: s.fileName,
           text: s.text,
           segments: s.segments,
+          embeddedImages: s.embeddedImages,
         })),
       });
+
+      // Promote any referenced upload image assets into note-owned private storage
+      const noteId = crypto.randomUUID();
+      const allowedSourceUploadIds = new Set(data.sources.map((s) => s.uploadId));
+      const promotedUrlMap = new Map<string, string>();
+      const usedAssetNames = new Set<string>();
+      const assetsToPersist: Array<{ fileName: string; mimeType: string; bytes: Buffer }> = [];
+      let disambigCounter = 1;
+
+      for (const section of studyNote.sections) {
+        for (const block of section.blocks) {
+          if (block.type !== 'image') continue;
+          const uploadMatch = block.src.match(UPLOAD_ASSET_URL_REGEX);
+          if (!uploadMatch) continue;
+          const [, srcUploadId, rawAssetName] = uploadMatch;
+          if (!allowedSourceUploadIds.has(srcUploadId)) continue;
+          const safeAssetName = validateAssetFileName(rawAssetName);
+          if (!safeAssetName) continue;
+
+          if (!promotedUrlMap.has(block.src)) {
+            const bytes = await workspaceRepo.readUploadAssetBytes({
+              userId,
+              uploadId: srcUploadId,
+              fileName: safeAssetName,
+            });
+            if (!bytes) continue;
+
+            let targetFileName = safeAssetName;
+            if (usedAssetNames.has(targetFileName)) {
+              targetFileName = `img_s${disambigCounter}_${safeAssetName.replace(/^img_/, '')}`;
+              disambigCounter += 1;
+            }
+            usedAssetNames.add(targetFileName);
+
+            assetsToPersist.push({
+              fileName: targetFileName,
+              mimeType: mimeTypeFromAssetName(targetFileName),
+              bytes,
+            });
+            promotedUrlMap.set(block.src, `/api/notes/${noteId}/assets/${targetFileName}`);
+          }
+
+          const promoted = promotedUrlMap.get(block.src);
+          if (promoted) {
+            block.src = promoted;
+          }
+        }
+      }
 
       const editorJson = studyNoteToTiptapDoc(studyNote);
       const extractedRefs = collectAllSourceRefs(studyNote);
@@ -443,8 +529,9 @@ export function createNotesRouter(
         resolvedGroupId = group.id;
       }
 
-      // 7. Persist canonical note JSON & finalize quota slot
+      // 7. Persist canonical note JSON & note-owned image assets, then finalize quota slot
       let savedNote = await notesRepo.createNote({
+        id: noteId,
         userId,
         groupId: resolvedGroupId,
         title: studyNote.title || data.title,
@@ -457,6 +544,14 @@ export function createNotesRouter(
         translatedToEnglish: data.translateToEnglish,
       });
 
+      if (assetsToPersist.length > 0) {
+        await notesRepo.saveNoteAssets({
+          noteId: savedNote.id,
+          userId,
+          assets: assetsToPersist,
+        });
+      }
+
       await notesRepo.markQuotaSucceeded({
         reservationId,
         userId,
@@ -465,6 +560,24 @@ export function createNotesRouter(
       reservationId = null;
 
       // 8. Generate and upload initial DOCX revision; keep saved note if export fails
+      const assetBytesByName = new Map(assetsToPersist.map((a) => [a.fileName, a.bytes]));
+      const resolveNoteLocalImageBytes = async (src: string): Promise<Buffer | null> => {
+        const match = src.match(NOTE_ASSET_URL_REGEX);
+        if (!match) return null;
+        const [, assetNoteId, rawAssetName] = match;
+        if (assetNoteId !== savedNote.id) return null;
+        const safeName = validateAssetFileName(rawAssetName);
+        if (!safeName) return null;
+        return (
+          assetBytesByName.get(safeName) ??
+          (await notesRepo.readNoteAssetBytes({
+            noteId: savedNote.id,
+            userId,
+            fileName: safeName,
+          }))
+        );
+      };
+
       try {
         const docxBuffer = await generateDocxBufferFromNote({
           title: savedNote.title,
@@ -474,6 +587,7 @@ export function createNotesRouter(
           formattingProfileName: savedNote.formattingProfileName,
           sourceRefs: savedNote.sourceRefs,
           translatedToEnglish: savedNote.translatedToEnglish,
+          resolveImageBytes: resolveNoteLocalImageBytes,
         });
 
         savedNote = await notesRepo.saveDocxExport({
@@ -532,6 +646,20 @@ export function createNotesRouter(
         return;
       }
 
+      const resolveNoteLocalImageBytes = async (src: string): Promise<Buffer | null> => {
+        const match = src.match(NOTE_ASSET_URL_REGEX);
+        if (!match) return null;
+        const [, assetNoteId, rawAssetName] = match;
+        if (assetNoteId !== note.id) return null;
+        const safeName = validateAssetFileName(rawAssetName);
+        if (!safeName) return null;
+        return notesRepo.readNoteAssetBytes({
+          noteId: note.id,
+          userId,
+          fileName: safeName,
+        });
+      };
+
       try {
         const docxBuffer = await generateDocxBufferFromNote({
           title: note.title,
@@ -541,6 +669,7 @@ export function createNotesRouter(
           formattingProfileName: note.formattingProfileName,
           sourceRefs: note.sourceRefs,
           translatedToEnglish: note.translatedToEnglish,
+          resolveImageBytes: resolveNoteLocalImageBytes,
         });
 
         const updated = await notesRepo.saveDocxExport({
@@ -562,6 +691,46 @@ export function createNotesRouter(
           note: failedNote ?? note,
         });
       }
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/notes/:noteId/assets/:assetName', requireAuth, async (req, res, next) => {
+    try {
+      const noteId = req.params.noteId;
+      if (!UUID_REGEX.test(noteId)) {
+        res.status(404).json({ error: 'Note asset not found.' });
+        return;
+      }
+
+      const safeAssetName = validateAssetFileName(req.params.assetName);
+      if (!safeAssetName) {
+        res.status(400).json({ error: 'Invalid asset filename.' });
+        return;
+      }
+
+      const userId = req.auth!.user.id;
+      const note = await notesRepo.getNoteByIdForUser(noteId, userId);
+      if (!note) {
+        res.status(404).json({ error: 'Note not found.' });
+        return;
+      }
+
+      const bytes = await notesRepo.readNoteAssetBytes({
+        noteId,
+        userId,
+        fileName: safeAssetName,
+      });
+      if (!bytes) {
+        res.status(404).json({ error: 'Note asset not found.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', mimeTypeFromAssetName(safeAssetName));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.send(bytes);
     } catch (error) {
       next(error);
     }

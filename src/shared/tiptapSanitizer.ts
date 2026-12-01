@@ -6,11 +6,17 @@ const ALLOWED_NOTE_IMAGE_HOSTS = new Set([
 ]);
 
 const ALLOWED_IMAGE_EXTENSIONS = /\.(png|jpg|jpeg|gif|webp)$/i;
+const PRIVATE_NOTE_ASSET_URL_REGEX =
+  /^\/api\/(?:uploads|notes)\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/assets\/img_[a-zA-Z0-9_-]{1,56}\.(?:png|jpg|jpeg|gif|webp)$/i;
 
 export function isAllowedNoteImageUrl(rawUrl: unknown): boolean {
   if (typeof rawUrl !== 'string') return false;
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 2_048) return false;
+
+  if (PRIVATE_NOTE_ASSET_URL_REGEX.test(trimmed)) {
+    return true;
+  }
 
   let parsed: URL;
   try {

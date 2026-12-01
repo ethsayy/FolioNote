@@ -17,6 +17,11 @@ import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
 import { uploadAndParseFile, type ProcessedUploadFile } from '../lib/uploadClient';
 import {
+  getWorkspaceCache,
+  invalidateWorkspaceCache,
+  setWorkspaceCache,
+} from '../lib/workspaceCache';
+import {
   deriveNoteTitleFromFilename,
   formatFileSize,
   formatUtcResetTime,
@@ -85,10 +90,18 @@ export function HomePage() {
   const [includeImages, setIncludeImages] = useState(false);
   const [customInstructions, setCustomInstructions] = useState('');
 
-  const [profiles, setProfiles] = useState<FormattingProfileRecord[]>([]);
-  const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
-  const [dailyQuota, setDailyQuota] = useState(6);
-  const [loadingConfig, setLoadingConfig] = useState(true);
+  const [profiles, setProfiles] = useState<FormattingProfileRecord[]>(
+    () => getWorkspaceCache<FormattingProfileRecord[]>('home:profiles') ?? []
+  );
+  const [dashboard, setDashboard] = useState<DashboardSummary | null>(
+    () => getWorkspaceCache<DashboardSummary>('home:dashboard') ?? null
+  );
+  const [dailyQuota, setDailyQuota] = useState(
+    () => getWorkspaceCache<DashboardSummary>('home:dashboard')?.quota.dailyLimit ?? 6
+  );
+  const [loadingConfig, setLoadingConfig] = useState(
+    () => !getWorkspaceCache<DashboardSummary>('home:dashboard')
+  );
 
   const [generating, setGenerating] = useState(false);
   const [generationStage, setGenerationStage] = useState<string | null>(null);
@@ -109,6 +122,8 @@ export function HomePage() {
     if (profileData) {
       const allProfiles = [profileData.builtinProfile, ...profileData.customProfiles];
       setProfiles(allProfiles);
+      setWorkspaceCache('home:profiles', allProfiles);
+      setWorkspaceCache('formatting:profiles', profileData);
       setFormattingProfileId((current) =>
         allProfiles.some((p) => p.id === current) ? current : profileData.builtinProfile.id
       );
@@ -116,6 +131,7 @@ export function HomePage() {
     if (dashboardData) {
       setDashboard(dashboardData);
       setDailyQuota(dashboardData.quota.dailyLimit);
+      setWorkspaceCache('home:dashboard', dashboardData);
     }
   }, []);
 
@@ -242,6 +258,7 @@ export function HomePage() {
             ocrText: '',
             combinedText: '',
             segments: [],
+            embeddedImages: [],
             warnings: [],
             errorMessage: message,
             stats: {
@@ -302,6 +319,9 @@ export function HomePage() {
           fileName: processed.fileName,
           text,
           ...(textEdited ? {} : { segments: processed.segments }),
+          ...(processed.embeddedImages && processed.embeddedImages.length > 0
+            ? { embeddedImages: processed.embeddedImages }
+            : {}),
         };
       })
       .filter((item): item is NonNullable<typeof item> => item !== null);
@@ -335,6 +355,8 @@ export function HomePage() {
       });
 
       pendingIdempotencyKeyRef.current = null;
+      invalidateWorkspaceCache('notes-library:');
+      invalidateWorkspaceCache('home:dashboard');
       navigate(`/notes/${response.note.id}`);
     } catch (err) {
       const msg =
@@ -693,6 +715,13 @@ export function HomePage() {
                           </div>
                           <span className="font-mono text-xs tabular-nums text-[var(--text-secondary)]">
                             {processed.stageLabel} · {formatFileSize(selected.size)}
+                            {(processed.embeddedImages?.length || processed.stats.embeddedImageCount) > 0
+                              ? ` · ${processed.embeddedImages?.length || processed.stats.embeddedImageCount} embedded ${
+                                  (processed.embeddedImages?.length || processed.stats.embeddedImageCount) === 1
+                                    ? 'image'
+                                    : 'images'
+                                }`
+                              : ''}
                             {typeof processed.ocrConfidence === 'number'
                               ? ` · OCR ${processed.ocrConfidence}%`
                               : ''}

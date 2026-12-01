@@ -1,3 +1,5 @@
+import type { EmbeddedDocumentImageMeta } from '../../shared/schemas';
+
 export interface SourceSegmentForChunking {
   label: string;
   text: string;
@@ -9,6 +11,7 @@ export interface SourceInputForChunking {
   fileName: string;
   text: string;
   segments?: SourceSegmentForChunking[];
+  embeddedImages?: EmbeddedDocumentImageMeta[];
 }
 
 export interface SourceChunk {

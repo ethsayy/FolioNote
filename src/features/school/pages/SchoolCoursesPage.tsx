@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { BookOpenCheck, RefreshCw, Search } from 'lucide-react';
+import {
+  getWorkspaceCache,
+  invalidateWorkspaceCache,
+  setWorkspaceCache,
+} from '../../../lib/workspaceCache';
 import { Button } from '../../../components/ui/Button';
 import { Card } from '../../../components/ui/Card';
 import { CardSkeleton } from '../../../components/ui/Skeleton';
@@ -11,8 +16,9 @@ import { getSchoolCourses, syncSchoolData } from '../schoolApi';
 import type { SchoolCoursesResponse } from '../schoolTypes';
 
 export function SchoolCoursesPage() {
-  const [data, setData] = useState<SchoolCoursesResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const cachedCourses = getWorkspaceCache<SchoolCoursesResponse>('school:courses');
+  const [data, setData] = useState<SchoolCoursesResponse | null>(() => cachedCourses ?? null);
+  const [loading, setLoading] = useState(() => !cachedCourses);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
@@ -23,6 +29,7 @@ export function SchoolCoursesPage() {
       setError(null);
       const res = await getSchoolCourses();
       setData(res);
+      setWorkspaceCache('school:courses', res);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Unable to load Canvas courses right now.'
@@ -42,6 +49,7 @@ export function SchoolCoursesPage() {
     setError(null);
     try {
       await syncSchoolData();
+      invalidateWorkspaceCache('school:');
       setSyncNotice('Canvas courses and assignments refreshed.');
       await loadCourses();
     } catch (err) {

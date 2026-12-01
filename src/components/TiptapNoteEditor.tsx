@@ -50,8 +50,8 @@ function StudyImageNodeView({ node, deleteNode, editor }: ReactNodeViewProps) {
   }
 
   return (
-    <NodeViewWrapper className="my-4">
-      <figure className="relative overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+    <NodeViewWrapper className="my-2.5">
+      <figure className="relative overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5">
         {editor.isEditable ? (
           <button
             type="button"
@@ -67,10 +67,10 @@ function StudyImageNodeView({ node, deleteNode, editor }: ReactNodeViewProps) {
           src={src}
           alt={alt}
           referrerPolicy="no-referrer"
-          className="mx-auto max-h-80 w-auto max-w-full rounded-lg object-contain"
+          className="mx-auto max-h-64 w-auto max-w-full rounded-lg object-contain"
         />
         {caption ? (
-          <figcaption className="mt-2 text-center text-xs leading-relaxed text-[var(--text-secondary)]">
+          <figcaption className="mt-1.5 text-center text-xs leading-relaxed text-[var(--text-secondary)]">
             {caption}
           </figcaption>
         ) : null}

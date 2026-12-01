@@ -14,6 +14,9 @@ import type { AuthRepository } from '../db/types';
 import type { WorkspaceRepository } from '../db/workspaceRepo';
 import { createRequireAuth } from '../middleware/auth';
 import { parseDocumentBuffer } from '../parsers/documentParser';
+import { mimeTypeFromAssetName, validateAssetFileName } from '../parsers/embeddedImages';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const uploadLimiter = registerUserRateLimiter(new SlidingWindowRateLimiter(60, 60_000));
 
@@ -172,6 +175,29 @@ export function createUploadsRouter(
           mimeType: upload.mimeType,
         });
 
+        const { extractedImages, ...parsedSummary } = parsed;
+        if (extractedImages.length > 0) {
+          await workspaceRepo.saveUploadAssets({
+            userId,
+            uploadId: upload.id,
+            assets: extractedImages.map((img) => ({
+              fileName: img.fileName,
+              mimeType: img.mimeType,
+              bytes: img.bytes,
+            })),
+          });
+        }
+
+        const embeddedImages = extractedImages.map((img) => ({
+          id: img.id,
+          fileName: img.fileName,
+          mimeType: img.mimeType,
+          width: img.width,
+          height: img.height,
+          ...(img.contextHint ? { contextHint: img.contextHint } : {}),
+          url: `/api/uploads/${upload.id}/assets/${img.fileName}`,
+        }));
+
         const updated = await workspaceRepo.updateUploadStatus({
           uploadId: upload.id,
           userId,
@@ -179,7 +205,13 @@ export function createUploadsRouter(
           extractedText: parsed.text,
         });
 
-        res.json({ upload: updated, parsed });
+        res.json({
+          upload: updated,
+          parsed: {
+            ...parsedSummary,
+            embeddedImages,
+          },
+        });
       } catch (parseErr) {
         await workspaceRepo.updateUploadStatus({
           uploadId: upload.id,
@@ -193,6 +225,46 @@ export function createUploadsRouter(
               : `Failed to parse ${upload.originalName}.`,
         });
       }
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/uploads/:uploadId/assets/:assetName', requireAuth, async (req, res, next) => {
+    try {
+      const uploadId = req.params.uploadId;
+      if (!UUID_REGEX.test(uploadId)) {
+        res.status(404).json({ error: 'Upload asset not found.' });
+        return;
+      }
+
+      const safeAssetName = validateAssetFileName(req.params.assetName);
+      if (!safeAssetName) {
+        res.status(400).json({ error: 'Invalid asset filename.' });
+        return;
+      }
+
+      const userId = req.auth!.user.id;
+      const upload = await workspaceRepo.findUploadByIdForUser(uploadId, userId);
+      if (!upload) {
+        res.status(404).json({ error: 'Upload not found.' });
+        return;
+      }
+
+      const assetBytes = await workspaceRepo.readUploadAssetBytes({
+        userId,
+        uploadId,
+        fileName: safeAssetName,
+      });
+      if (!assetBytes) {
+        res.status(404).json({ error: 'Upload asset not found.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', mimeTypeFromAssetName(safeAssetName));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(assetBytes);
     } catch (error) {
       next(error);
     }

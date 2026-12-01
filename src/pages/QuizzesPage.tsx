@@ -10,6 +10,11 @@ import {
   Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import {
+  getWorkspaceCache,
+  invalidateWorkspaceCache,
+  setWorkspaceCache,
+} from '../lib/workspaceCache';
 import { formatUtcResetTime, QUIZ_QUESTION_TYPES } from '../shared/fileValidation';
 import type {
   NoteSummaryRecord,
@@ -33,10 +38,15 @@ function getQuestionTypeLabel(type: QuizQuestionType): string {
 }
 
 export function QuizzesPage() {
-  const [quizzes, setQuizzes] = useState<QuizSummaryRecord[]>([]);
-  const [quota, setQuota] = useState<QuotaStatus | null>(null);
-  const [notes, setNotes] = useState<NoteSummaryRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const cachedQuizzes = getWorkspaceCache<QuizzesListResponse>('quizzes:list');
+  const cachedNotes = getWorkspaceCache<NoteSummaryRecord[]>('notes-library:notes');
+
+  const [quizzes, setQuizzes] = useState<QuizSummaryRecord[]>(
+    () => cachedQuizzes?.quizzes ?? []
+  );
+  const [quota, setQuota] = useState<QuotaStatus | null>(() => cachedQuizzes?.quota ?? null);
+  const [notes, setNotes] = useState<NoteSummaryRecord[]>(() => cachedNotes ?? []);
+  const [loading, setLoading] = useState(() => !cachedQuizzes);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
@@ -56,6 +66,10 @@ export function QuizzesPage() {
       setQuizzes(quizRes.quizzes);
       setQuota(quizRes.quota);
       setNotes(notesRes.notes);
+      setWorkspaceCache('quizzes:list', quizRes);
+      if (notesRes.notes.length > 0) {
+        setWorkspaceCache('notes-library:notes', notesRes.notes);
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to load your quiz history.');
     } finally {
@@ -88,6 +102,7 @@ export function QuizzesPage() {
       const removedTitle = quizToDelete.title;
       setQuizToDelete(null);
       setActionNotice(`Deleted quiz "${removedTitle}" and its saved attempts.`);
+      invalidateWorkspaceCache('quizzes:list');
       await loadQuizzes();
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : 'Could not delete quiz.');

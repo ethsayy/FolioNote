@@ -1,16 +1,31 @@
+import path from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
-import { inspectZipSafely, normalizeExtension, verifyFileSignature } from './security';
+import { encodeRawPixelsToPng, inspectEmbeddedImageBytes } from './embeddedImages';
+import { inspectZipSafely, normalizeExtension, verifyFileSignature, type SafeZipArchive } from './security';
 
 export const MAX_EXTRACTED_CHARS = 400_000;
 export const MAX_PDF_PARSE_PAGES = 120;
 export const MAX_OCR_PAGES = 15;
 export const SCANNED_PAGE_MIN_CHARS = 20;
+export const MAX_EXTRACTED_IMAGES_PER_FILE = 80;
+export const MAX_EXTRACTED_IMAGE_BYTES = 5 * 1024 * 1024;
 
 export interface ParsedSegment {
   label: string;
   text: string;
   pageNumber?: number;
   slideNumber?: number;
+}
+
+export interface ExtractedDocumentImage {
+  id: string;
+  fileName: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+  ext: 'png' | 'jpg' | 'gif' | 'webp';
+  width: number;
+  height: number;
+  contextHint?: string;
+  bytes: Buffer;
 }
 
 export interface ParsedDocumentStats {
@@ -27,6 +42,7 @@ export interface ParsedDocumentResult {
   detectedKind: string;
   text: string;
   segments: ParsedSegment[];
+  extractedImages: ExtractedDocumentImage[];
   needsOcr: boolean;
   needsOcrPages: number[];
   warnings: string[];
@@ -41,6 +57,183 @@ const xmlParser = new XMLParser({
   processEntities: false, // XXE hardening: disable external/entity expansion
   allowBooleanAttributes: true,
 });
+
+function createImageCollector() {
+  const images: ExtractedDocumentImage[] = [];
+  const byKey = new Map<string, ExtractedDocumentImage>();
+
+  return {
+    register(key: string, bytes: Buffer, contextHint?: string): ExtractedDocumentImage | null {
+      const existing = byKey.get(key);
+      if (existing) {
+        if (!existing.contextHint && contextHint) {
+          existing.contextHint = contextHint.slice(0, 200);
+        }
+        return existing;
+      }
+      if (images.length >= MAX_EXTRACTED_IMAGES_PER_FILE) {
+        return null;
+      }
+      if (!bytes || bytes.length === 0 || bytes.length > MAX_EXTRACTED_IMAGE_BYTES) {
+        return null;
+      }
+      const inspected = inspectEmbeddedImageBytes(bytes);
+      if (!inspected) {
+        return null;
+      }
+
+      const index = images.length + 1;
+      const id = `img_${index}`;
+      const fileName = `${id}.${inspected.ext}`;
+      const cleanHint = contextHint
+        ?.replace(/[\r\n]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 200);
+
+      const entry: ExtractedDocumentImage = {
+        id,
+        fileName,
+        mimeType: inspected.mimeType,
+        ext: inspected.ext,
+        width: inspected.width,
+        height: inspected.height,
+        ...(cleanHint ? { contextHint: cleanHint } : {}),
+        bytes,
+      };
+      images.push(entry);
+      byKey.set(key, entry);
+      return entry;
+    },
+    list(): ExtractedDocumentImage[] {
+      return images;
+    },
+  };
+}
+
+function formatEmbeddedImageMarker(img: ExtractedDocumentImage): string {
+  return img.contextHint
+    ? `[Embedded Image: ${img.fileName} (${img.contextHint})]`
+    : `[Embedded Image: ${img.fileName}]`;
+}
+
+function resolveOpenXmlRelationshipTarget(baseDir: string, target: string): string | null {
+  const trimmed = target.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) return null;
+  if (trimmed.startsWith('/')) {
+    return path.posix.normalize(trimmed.slice(1));
+  }
+  const joined = path.posix.normalize(path.posix.join(baseDir, trimmed));
+  if (joined.startsWith('..')) return null;
+  return joined;
+}
+
+async function readOpenXmlRelsMap(
+  archive: SafeZipArchive,
+  relsPath: string,
+  sourceDir: string
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  if (!archive.entryNames.includes(relsPath)) return map;
+  const xml = await archive.readTextEntry(relsPath);
+  if (!xml) return map;
+
+  try {
+    const parsed = xmlParser.parse(xml) as unknown[];
+    const walkRels = (nodes: unknown) => {
+      if (!Array.isArray(nodes)) return;
+      for (const node of nodes) {
+        if (!node || typeof node !== 'object') continue;
+        const rec = node as Record<string, unknown>;
+        if ('Relationship' in rec) {
+          const rId = getElementAttr(node, 'Id');
+          const target = getElementAttr(node, 'Target');
+          const targetMode = (getElementAttr(node, 'TargetMode') ?? '').toLowerCase();
+          if (rId && target && targetMode !== 'external') {
+            const resolved = resolveOpenXmlRelationshipTarget(sourceDir, target);
+            if (resolved) {
+              map.set(rId, resolved);
+            }
+          }
+        }
+        for (const [k, v] of Object.entries(rec)) {
+          if (k !== ':@' && Array.isArray(v)) {
+            walkRels(v);
+          }
+        }
+      }
+    };
+    walkRels(parsed);
+  } catch {
+    // Best-effort relationship parsing
+  }
+  return map;
+}
+
+interface ImageRefHit {
+  rId: string;
+  hint?: string;
+}
+
+function collectDrawingImageRefs(nodes: unknown, inheritedHint?: string): ImageRefHit[] {
+  if (!Array.isArray(nodes)) return [];
+  const hits: ImageRefHit[] = [];
+
+  // Pre-scan same-level descriptor nodes (wp:docPr / p:cNvPr)
+  let localHint = inheritedHint;
+  for (const node of nodes) {
+    if (!node || typeof node !== 'object') continue;
+    const rec = node as Record<string, unknown>;
+    if ('wp:docPr' in rec || 'p:cNvPr' in rec) {
+      const descr = getElementAttr(node, 'descr')?.trim();
+      const title = getElementAttr(node, 'title')?.trim();
+      const name = getElementAttr(node, 'name')?.trim();
+      const picked = descr || title || (name && !/^Picture\s+\d+$/i.test(name) ? name : '');
+      if (picked) {
+        localHint = picked;
+      }
+    }
+    if ('p:nvPicPr' in rec) {
+      for (const child of getElementChildren(node, 'p:nvPicPr')) {
+        if (child && typeof child === 'object' && 'p:cNvPr' in (child as Record<string, unknown>)) {
+          const descr = getElementAttr(child, 'descr')?.trim();
+          const title = getElementAttr(child, 'title')?.trim();
+          const name = getElementAttr(child, 'name')?.trim();
+          const picked = descr || title || (name && !/^Picture\s+\d+$/i.test(name) ? name : '');
+          if (picked) {
+            localHint = picked;
+          }
+        }
+      }
+    }
+  }
+
+  for (const node of nodes) {
+    if (!node || typeof node !== 'object') continue;
+    const rec = node as Record<string, unknown>;
+    if ('a:blip' in rec) {
+      const embedId = getElementAttr(node, 'r:embed') || getElementAttr(node, 'r:link');
+      if (embedId) {
+        hits.push({ rId: embedId, hint: localHint });
+      }
+    } else if ('v:imagedata' in rec) {
+      const relId = getElementAttr(node, 'r:id') || getElementAttr(node, 'o:relid');
+      if (relId) {
+        const title = getElementAttr(node, 'o:title')?.trim();
+        hits.push({ rId: relId, hint: title || localHint });
+      }
+    }
+
+    for (const [key, val] of Object.entries(rec)) {
+      if (key === ':@') continue;
+      if (Array.isArray(val)) {
+        hits.push(...collectDrawingImageRefs(val, localHint));
+      }
+    }
+  }
+
+  return hits;
+}
 
 function truncateSafely(text: string, warnings: string[]): string {
   const normalized = text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
@@ -101,11 +294,43 @@ function getElementAttr(item: unknown, attrName: string): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-function parseDocxParagraph(pItem: unknown): {
+async function resolveDocxImageMarkers(
+  refs: ImageRefHit[],
+  archive: SafeZipArchive,
+  relsMap: Map<string, string>,
+  collector: ReturnType<typeof createImageCollector>,
+  fallbackContext?: string
+): Promise<string[]> {
+  const markers: string[] = [];
+  for (const ref of refs) {
+    const entryPath = relsMap.get(ref.rId);
+    if (!entryPath || !archive.entryNames.includes(entryPath)) continue;
+    try {
+      const bytes = await archive.readBinaryEntry(entryPath, MAX_EXTRACTED_IMAGE_BYTES);
+      if (!bytes) continue;
+      const hint = ref.hint || fallbackContext;
+      const registered = collector.register(entryPath, bytes, hint);
+      if (registered) {
+        markers.push(formatEmbeddedImageMarker(registered));
+      }
+    } catch {
+      // Ignore oversized/unreadable individual media items
+    }
+  }
+  return markers;
+}
+
+async function parseDocxParagraph(
+  pItem: unknown,
+  archive: SafeZipArchive,
+  relsMap: Map<string, string>,
+  collector: ReturnType<typeof createImageCollector>
+): Promise<{
   text: string;
   headingLevel: number | null;
   isListItem: boolean;
-} {
+  imageMarkers: string[];
+}> {
   const children = getElementChildren(pItem, 'w:p');
   let headingLevel: number | null = null;
   let isListItem = false;
@@ -143,37 +368,63 @@ function parseDocxParagraph(pItem: unknown): {
     }
   }
 
+  const cleanText = text.replace(/\s+\n/g, '\n').trim();
+  const refs = collectDrawingImageRefs(children);
+  const imageMarkers =
+    refs.length > 0
+      ? await resolveDocxImageMarkers(refs, archive, relsMap, collector, cleanText.slice(0, 120))
+      : [];
+
   return {
-    text: text.replace(/\s+\n/g, '\n').trim(),
+    text: cleanText,
     headingLevel,
     isListItem,
+    imageMarkers,
   };
 }
 
-function collectDocxCellParagraphs(nodes: unknown[]): string[] {
+async function collectDocxCellParagraphs(
+  nodes: unknown[],
+  archive: SafeZipArchive,
+  relsMap: Map<string, string>,
+  collector: ReturnType<typeof createImageCollector>
+): Promise<string[]> {
   const cellParagraphs: string[] = [];
   for (const node of nodes) {
     if (!node || typeof node !== 'object') continue;
     const rec = node as Record<string, unknown>;
     if ('w:p' in rec) {
-      const p = parseDocxParagraph(node);
-      if (p.text) cellParagraphs.push(p.text);
+      const p = await parseDocxParagraph(node, archive, relsMap, collector);
+      const combined = [p.text, ...p.imageMarkers].filter(Boolean).join(' ');
+      if (combined) cellParagraphs.push(combined);
     } else if ('w:sdt' in rec) {
       const sdtChildren = getElementChildren(node, 'w:sdt');
       for (const sChild of sdtChildren) {
         if (sChild && typeof sChild === 'object' && 'w:sdtContent' in (sChild as Record<string, unknown>)) {
-          cellParagraphs.push(...collectDocxCellParagraphs(getElementChildren(sChild, 'w:sdtContent')));
+          cellParagraphs.push(
+            ...(await collectDocxCellParagraphs(
+              getElementChildren(sChild, 'w:sdtContent'),
+              archive,
+              relsMap,
+              collector
+            ))
+          );
         }
       }
     } else if ('w:tbl' in rec) {
-      const nestedTable = parseDocxTable(node);
+      const nestedTable = await parseDocxTable(node, archive, relsMap, collector);
       if (nestedTable) cellParagraphs.push(nestedTable.replace(/\n/g, ' / '));
     }
   }
   return cellParagraphs;
 }
 
-function parseDocxTable(tblItem: unknown): string {
+async function parseDocxTable(
+  tblItem: unknown,
+  archive: SafeZipArchive,
+  relsMap: Map<string, string>,
+  collector: ReturnType<typeof createImageCollector>
+): Promise<string> {
   const tblChildren = getElementChildren(tblItem, 'w:tbl');
   const rows: string[] = [];
 
@@ -186,7 +437,7 @@ function parseDocxTable(tblItem: unknown): string {
       const tcChildren = getElementChildren(trChild, 'w:tc');
       if (tcChildren.length === 0) continue;
 
-      const cellParagraphs = collectDocxCellParagraphs(tcChildren);
+      const cellParagraphs = await collectDocxCellParagraphs(tcChildren, archive, relsMap, collector);
       cells.push(cellParagraphs.join(' / ').replace(/\|/g, '\\|'));
     }
 
@@ -216,6 +467,9 @@ async function parseDocx(buffer: Buffer): Promise<ParsedDocumentResult> {
     throw new Error('Could not read word/document.xml.');
   }
 
+  const relsMap = await readOpenXmlRelsMap(archive, 'word/_rels/document.xml.rels', 'word');
+  const collector = createImageCollector();
+
   const parsed = xmlParser.parse(documentXml) as unknown[];
   const docNode = parsed.find((n) => n && typeof n === 'object' && 'w:document' in n);
   const docChildren = getElementChildren(docNode, 'w:document');
@@ -227,24 +481,27 @@ async function parseDocx(buffer: Buffer): Promise<ParsedDocumentResult> {
   let tables = 0;
   let lists = 0;
 
-  const walkBodyNodes = (nodes: unknown[]) => {
+  const walkBodyNodes = async (nodes: unknown[]) => {
     for (const child of nodes) {
       if (!child || typeof child !== 'object') continue;
       const rec = child as Record<string, unknown>;
       if ('w:p' in rec) {
-        const p = parseDocxParagraph(child);
-        if (!p.text) continue;
-        if (p.headingLevel) {
+        const p = await parseDocxParagraph(child, archive, relsMap, collector);
+        if (!p.text && p.imageMarkers.length === 0) continue;
+        if (p.headingLevel && p.text) {
           headings += 1;
           lines.push(`${'#'.repeat(p.headingLevel)} ${p.text}`);
-        } else if (p.isListItem) {
+        } else if (p.isListItem && p.text) {
           lists += 1;
           lines.push(`- ${p.text}`);
-        } else {
+        } else if (p.text) {
           lines.push(p.text);
         }
+        if (p.imageMarkers.length > 0) {
+          lines.push(p.imageMarkers.join('\n'));
+        }
       } else if ('w:tbl' in rec) {
-        const tableMd = parseDocxTable(child);
+        const tableMd = await parseDocxTable(child, archive, relsMap, collector);
         if (tableMd) {
           tables += 1;
           lines.push(tableMd);
@@ -252,25 +509,49 @@ async function parseDocx(buffer: Buffer): Promise<ParsedDocumentResult> {
       } else if ('w:sdt' in rec) {
         for (const sdtChild of getElementChildren(child, 'w:sdt')) {
           if (sdtChild && typeof sdtChild === 'object' && 'w:sdtContent' in (sdtChild as Record<string, unknown>)) {
-            walkBodyNodes(getElementChildren(sdtChild, 'w:sdtContent'));
+            await walkBodyNodes(getElementChildren(sdtChild, 'w:sdtContent'));
           }
         }
       }
     }
   };
 
-  walkBodyNodes(bodyChildren);
+  await walkBodyNodes(bodyChildren);
+
+  // Pick up any unreferenced media files inside word/media/ (e.g., headers/footers/shapes)
+  const wordMediaEntries = archive.entryNames.filter((n) => n.startsWith('word/media/'));
+  const trailingMarkers: string[] = [];
+  for (const mediaPath of wordMediaEntries) {
+    if (collector.list().length >= MAX_EXTRACTED_IMAGES_PER_FILE) break;
+    try {
+      const bytes = await archive.readBinaryEntry(mediaPath, MAX_EXTRACTED_IMAGE_BYTES);
+      if (!bytes) continue;
+      const before = collector.list().length;
+      const img = collector.register(mediaPath, bytes, path.posix.basename(mediaPath));
+      if (img && collector.list().length > before) {
+        trailingMarkers.push(formatEmbeddedImageMarker(img));
+      }
+    } catch {
+      // Ignore individual unreadable media entries
+    }
+  }
+  if (trailingMarkers.length > 0) {
+    lines.push(trailingMarkers.join('\n'));
+  }
 
   const text = truncateSafely(lines.join('\n\n'), warnings);
   if (!text) {
     warnings.push('No readable text content was found inside this DOCX file.');
   }
 
+  const extractedImages = collector.list();
+
   return {
     extension: '.docx',
     detectedKind: 'zip_openxml',
     text,
     segments: text ? [{ label: 'Document Body', text }] : [],
+    extractedImages,
     needsOcr: false,
     needsOcrPages: [],
     warnings,
@@ -280,7 +561,7 @@ async function parseDocx(buffer: Buffer): Promise<ParsedDocumentResult> {
       headings,
       tables,
       lists,
-      embeddedImageCount: archive.entryNames.filter((n) => n.startsWith('word/media/')).length,
+      embeddedImageCount: Math.max(wordMediaEntries.length, extractedImages.length),
     },
   };
 }
@@ -325,10 +606,11 @@ async function parsePptx(buffer: Buffer): Promise<ParsedDocumentResult> {
     throw new Error('Invalid PPTX structure: no slides found under ppt/slides/.');
   }
 
-  const embeddedImageCount = archive.entryNames.filter((name) =>
-    /^ppt\/media\/.+\.(png|jpg|jpeg)$/i.test(name)
+  const rawMediaCount = archive.entryNames.filter((name) =>
+    /^ppt\/media\/.+\.(png|jpg|jpeg|gif|webp)$/i.test(name)
   ).length;
 
+  const collector = createImageCollector();
   const segments: ParsedSegment[] = [];
   let headings = 0;
 
@@ -337,6 +619,27 @@ async function parsePptx(buffer: Buffer): Promise<ParsedDocumentResult> {
     if (!xml) continue;
     const parsed = xmlParser.parse(xml) as unknown[];
     const paragraphs = extractPptxShapeParagraphs(parsed);
+
+    const slideRelsPath = `ppt/slides/_rels/slide${slide.slideNumber}.xml.rels`;
+    const slideRelsMap = await readOpenXmlRelsMap(archive, slideRelsPath, 'ppt/slides');
+    const slideImageRefs = collectDrawingImageRefs(parsed);
+    const slideMarkers: string[] = [];
+    const slideContext = paragraphs[0]?.slice(0, 100) || `Slide ${slide.slideNumber}`;
+
+    for (const ref of slideImageRefs) {
+      const targetPath = slideRelsMap.get(ref.rId);
+      if (!targetPath || !archive.entryNames.includes(targetPath)) continue;
+      try {
+        const bytes = await archive.readBinaryEntry(targetPath, MAX_EXTRACTED_IMAGE_BYTES);
+        if (!bytes) continue;
+        const img = collector.register(targetPath, bytes, ref.hint || slideContext);
+        if (img) {
+          slideMarkers.push(formatEmbeddedImageMarker(img));
+        }
+      } catch {
+        // Ignore oversized/corrupted slide media
+      }
+    }
 
     const notesPath = `ppt/notesSlides/notesSlide${slide.slideNumber}.xml`;
     let notesLines: string[] = [];
@@ -358,6 +661,9 @@ async function parsePptx(buffer: Buffer): Promise<ParsedDocumentResult> {
     if (paragraphs.length > 0) {
       slideParts.push(...paragraphs);
     }
+    if (slideMarkers.length > 0) {
+      slideParts.push(...slideMarkers);
+    }
     if (notesLines.length > 0) {
       slideParts.push(`Speaker notes: ${notesLines.join(' ')}`);
     }
@@ -370,6 +676,9 @@ async function parsePptx(buffer: Buffer): Promise<ParsedDocumentResult> {
     });
   }
 
+  const extractedImages = collector.list();
+  const embeddedImageCount = Math.max(rawMediaCount, extractedImages.length);
+
   const combined = truncateSafely(
     segments.map((s) => s.text).join('\n\n'),
     warnings
@@ -377,7 +686,7 @@ async function parsePptx(buffer: Buffer): Promise<ParsedDocumentResult> {
 
   if (embeddedImageCount > 0) {
     warnings.push(
-      `Detected ${embeddedImageCount} embedded PNG/JPG image${embeddedImageCount === 1 ? '' : 's'} in slides; best-effort browser OCR can scan embedded media.`
+      `Detected ${embeddedImageCount} embedded image${embeddedImageCount === 1 ? '' : 's'} in slides${extractedImages.length > 0 ? ` (${extractedImages.length} extracted for note embedding)` : '; best-effort browser OCR can scan embedded media'}.`
     );
   }
 
@@ -386,6 +695,7 @@ async function parsePptx(buffer: Buffer): Promise<ParsedDocumentResult> {
     detectedKind: 'zip_openxml',
     text: combined,
     segments,
+    extractedImages,
     needsOcr: embeddedImageCount > 0,
     needsOcrPages: [],
     warnings,
@@ -398,6 +708,46 @@ async function parsePptx(buffer: Buffer): Promise<ParsedDocumentResult> {
       embeddedImageCount,
     },
   };
+}
+
+interface PdfDecodedImageObject {
+  width?: number;
+  height?: number;
+  data?: Uint8Array | Uint8ClampedArray;
+  kind?: number;
+}
+
+function resolvePdfPageObj(page: { objs: { get: (id: string, cb?: (obj: unknown) => void) => unknown } }, objId: string): Promise<PdfDecodedImageObject | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    }, 250);
+
+    try {
+      const immediate = page.objs.get(objId, (obj) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve((obj as PdfDecodedImageObject) ?? null);
+        }
+      });
+      if (immediate && !settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(immediate as PdfDecodedImageObject);
+      }
+    } catch {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(null);
+      }
+    }
+  });
 }
 
 async function parsePdf(buffer: Buffer): Promise<ParsedDocumentResult> {
@@ -432,7 +782,12 @@ async function parsePdf(buffer: Buffer): Promise<ParsedDocumentResult> {
 
     const segments: ParsedSegment[] = [];
     const needsOcrPages: number[] = [];
+    const collector = createImageCollector();
     let skippedOcrPages = 0;
+
+    const ops = pdfjs.OPS as Record<string, number | undefined> | undefined;
+    const paintImageOp = ops?.paintImageXObject ?? 85;
+    const paintJpegOp = ops?.paintJpegXObject ?? 82;
 
     for (let pageNum = 1; pageNum <= pagesToParse; pageNum += 1) {
       const page = await pdfDoc.getPage(pageNum);
@@ -450,10 +805,57 @@ async function parsePdf(buffer: Buffer): Promise<ParsedDocumentResult> {
         }
       }
 
+      const pageImageMarkers: string[] = [];
+      try {
+        const opList = await page.getOperatorList();
+        const seenPageObjIds = new Set<string>();
+        for (let i = 0; i < opList.fnArray.length; i += 1) {
+          if (collector.list().length >= MAX_EXTRACTED_IMAGES_PER_FILE) break;
+          const fn = opList.fnArray[i];
+          if (fn !== paintImageOp && fn !== paintJpegOp) continue;
+          const args = opList.argsArray[i];
+          const objId = Array.isArray(args) && typeof args[0] === 'string' ? args[0] : null;
+          if (!objId || seenPageObjIds.has(objId)) continue;
+          seenPageObjIds.add(objId);
+
+          const decoded = await resolvePdfPageObj(page, objId);
+          if (!decoded || !decoded.width || !decoded.height || !decoded.data) continue;
+          const pixelCount = decoded.width * decoded.height;
+          if (pixelCount <= 0) continue;
+
+          const ratio = Math.round(decoded.data.length / pixelCount);
+          const channels: 1 | 3 | 4 | null =
+            ratio === 4 ? 4 : ratio === 3 ? 3 : ratio === 1 ? 1 : null;
+          if (!channels) continue;
+
+          const pngBytes = encodeRawPixelsToPng({
+            width: decoded.width,
+            height: decoded.height,
+            channels,
+            data: new Uint8Array(decoded.data.buffer, decoded.data.byteOffset, decoded.data.byteLength),
+          });
+          if (!pngBytes) continue;
+
+          const registered = collector.register(
+            `pdf:${pageNum}:${objId}`,
+            pngBytes,
+            `Page ${pageNum}`
+          );
+          if (registered) {
+            pageImageMarkers.push(formatEmbeddedImageMarker(registered));
+          }
+        }
+      } catch {
+        // Best-effort PDF embedded image extraction; continue with extracted text
+      }
+
+      const markerSuffix = pageImageMarkers.length > 0 ? `\n${pageImageMarkers.join('\n')}` : '';
       segments.push({
         label: `Page ${pageNum}`,
         pageNumber: pageNum,
-        text: pageText ? `## Page ${pageNum}\n${pageText}` : `## Page ${pageNum}\n[Scanned or image-only page — awaiting browser OCR]`,
+        text: pageText
+          ? `## Page ${pageNum}\n${pageText}${markerSuffix}`
+          : `## Page ${pageNum}\n[Scanned or image-only page — awaiting browser OCR]${markerSuffix}`,
       });
     }
 
@@ -474,11 +876,14 @@ async function parsePdf(buffer: Buffer): Promise<ParsedDocumentResult> {
       warnings
     );
 
+    const extractedImages = collector.list();
+
     return {
       extension: '.pdf',
       detectedKind: 'pdf',
       text,
       segments,
+      extractedImages,
       needsOcr: needsOcrPages.length > 0,
       needsOcrPages,
       warnings,
@@ -488,7 +893,7 @@ async function parsePdf(buffer: Buffer): Promise<ParsedDocumentResult> {
         headings: segments.length,
         tables: 0,
         lists: 0,
-        embeddedImageCount: 0,
+        embeddedImageCount: extractedImages.length,
       },
     };
   } finally {
@@ -527,6 +932,7 @@ function parsePlainOrMarkdown(buffer: Buffer, extension: '.txt' | '.md'): Parsed
     detectedKind: 'utf8_text',
     text,
     segments: text ? [{ label: extension === '.md' ? 'Markdown Document' : 'Plain Text', text }] : [],
+    extractedImages: [],
     needsOcr: false,
     needsOcrPages: [],
     warnings,
@@ -570,6 +976,7 @@ export async function parseDocumentBuffer(input: {
       detectedKind: sig.detectedKind,
       text: '',
       segments: [],
+      extractedImages: [],
       needsOcr: true,
       needsOcrPages: [1],
       warnings: ['Image validated. Run best-effort browser OCR to extract text before generation.'],

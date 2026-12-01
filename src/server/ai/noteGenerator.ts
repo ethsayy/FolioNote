@@ -2,6 +2,7 @@ import { Type } from '@google/genai';
 import {
   BILINGUAL_TRANSLATION_RULE,
   studyNoteSchema,
+  type EmbeddedDocumentImageMeta,
   type FormattingProfileJson,
   type StudyNote,
   type StudyNoteBlock,
@@ -9,8 +10,8 @@ import {
 } from '../../shared/schemas';
 import { getGeminiClient, GeminiUpstreamError, normalizeGeminiError } from './geminiClient';
 import {
-  MAX_TOPIC_IMAGES_PER_NOTE,
-  resolveTopicImages,
+  resolveTopicImagesByTarget,
+  type ResolveTopicImagesByTargetFn,
   type ResolveTopicImagesFn,
   type TopicImageRequest,
 } from './imageResolver';
@@ -25,14 +26,88 @@ export interface GenerateNoteInput {
   customInstructions?: string;
   sources: SourceInputForChunking[];
   resolveImages?: ResolveTopicImagesFn;
+  resolveImagesByTarget?: ResolveTopicImagesByTargetFn;
 }
 
 export type GenerateStudyNoteFn = (input: GenerateNoteInput) => Promise<StudyNote>;
 
 function buildStudyNoteResponseSchema(
   includeImages: boolean,
-  strictDefaultMemorization = false
+  strictDefaultMemorization = false,
+  hasEmbeddedImages = false
 ) {
+  const blockProperties: Record<string, unknown> = {
+    type: {
+      type: Type.STRING,
+      description: strictDefaultMemorization
+        ? 'One of: definition, bulletList, numberedList, table, callout, paragraph. Prefer definition blocks for every term, vocabulary item, or concept.'
+        : 'One of: paragraph, bulletList, numberedList, definition, table, callout',
+    },
+    text: {
+      type: Type.STRING,
+      description: strictDefaultMemorization
+        ? 'Concise, clutter-free body text when type is paragraph or callout. Wrap core recall keywords in **bold**.'
+        : 'Body text when type is paragraph or callout.',
+    },
+    items: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: strictDefaultMemorization
+        ? 'Concise list items when type is bulletList or numberedList, wrapping key recall words in **bold**.'
+        : 'List items when type is bulletList or numberedList.',
+    },
+    term: {
+      type: Type.STRING,
+      description: strictDefaultMemorization
+        ? 'Exact term, vocabulary item, formula name, or concept when type is definition (include every single term from the source without omitting minor items).'
+        : 'Key term when type is definition.',
+    },
+    explanation: {
+      type: Type.STRING,
+      description: strictDefaultMemorization
+        ? 'Concise, clutter-free definition explanation tailored for student memorization. Strictly wrap core operative keywords and distinguishing recall phrases in **bold** markdown (e.g. "Anaerobic **breakdown** of **glucose** into **two pyruvate molecules** in the **cytosol**.").'
+        : 'Concise definition explanation when type is definition.',
+    },
+    label: {
+      type: Type.STRING,
+      description: 'Short label when type is callout (e.g. Exam Tip, Formula, Review).',
+    },
+    headers: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Column headers when type is table.',
+    },
+    rows: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+      },
+      description: 'Data rows when type is table.',
+    },
+  };
+
+  if (hasEmbeddedImages) {
+    blockProperties.documentImageId = {
+      type: Type.STRING,
+      description:
+        'Exact embedded image identifier or filename (e.g. "img_1.png") from [Embedded Image: ...] markers or <embedded_document_images> that directly illustrates this specific term, definition, or paragraph.',
+    };
+  }
+  if (includeImages) {
+    blockProperties.imageQuery = {
+      type: Type.STRING,
+      description:
+        'Optional 1-4 word encyclopedia noun for this specific term/definition/block when seeing a concrete physical item, component, mechanism, organism, apparatus, diagram, or artifact clarifies it.',
+    };
+  }
+  if (hasEmbeddedImages || includeImages) {
+    blockProperties.imageCaption = {
+      type: Type.STRING,
+      description: 'Concise 1-sentence caption for the image attached to this term or block.',
+    };
+  }
+
   const sectionProperties: Record<string, unknown> = {
     heading: { type: Type.STRING, description: 'Section topic heading.' },
     level: {
@@ -43,56 +118,7 @@ function buildStudyNoteResponseSchema(
       type: Type.ARRAY,
       items: {
         type: Type.OBJECT,
-        properties: {
-          type: {
-            type: Type.STRING,
-            description: strictDefaultMemorization
-              ? 'One of: definition, bulletList, numberedList, table, callout, paragraph. Prefer definition blocks for every term, vocabulary item, or concept.'
-              : 'One of: paragraph, bulletList, numberedList, definition, table, callout',
-          },
-          text: {
-            type: Type.STRING,
-            description: strictDefaultMemorization
-              ? 'Concise, clutter-free body text when type is paragraph or callout. Wrap core recall keywords in **bold**.'
-              : 'Body text when type is paragraph or callout.',
-          },
-          items: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: strictDefaultMemorization
-              ? 'Concise list items when type is bulletList or numberedList, wrapping key recall words in **bold**.'
-              : 'List items when type is bulletList or numberedList.',
-          },
-          term: {
-            type: Type.STRING,
-            description: strictDefaultMemorization
-              ? 'Exact term, vocabulary item, formula name, or concept when type is definition (include every single term from the source without omitting minor items).'
-              : 'Key term when type is definition.',
-          },
-          explanation: {
-            type: Type.STRING,
-            description: strictDefaultMemorization
-              ? 'Concise, clutter-free definition explanation tailored for student memorization. Strictly wrap core operative keywords and distinguishing recall phrases in **bold** markdown (e.g. "Anaerobic **breakdown** of **glucose** into **two pyruvate molecules** in the **cytosol**.").'
-              : 'Concise definition explanation when type is definition.',
-          },
-          label: {
-            type: Type.STRING,
-            description: 'Short label when type is callout (e.g. Exam Tip, Formula, Review).',
-          },
-          headers: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: 'Column headers when type is table.',
-          },
-          rows: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            description: 'Data rows when type is table.',
-          },
-        },
+        properties: blockProperties,
         required: ['type'],
       },
     },
@@ -110,12 +136,21 @@ function buildStudyNoteResponseSchema(
     },
   };
 
+  if (hasEmbeddedImages) {
+    sectionProperties.documentImageId = {
+      type: Type.STRING,
+      description:
+        'Optional exact embedded image filename/id from [Embedded Image: ...] when an embedded source image illustrates the section broadly rather than one specific block.',
+    };
+  }
   if (includeImages) {
     sectionProperties.imageQuery = {
       type: Type.STRING,
       description:
         'Optional 1-4 word encyclopedia noun ONLY when seeing a concrete physical item, organism, anatomical structure, apparatus, artifact, or diagram directly clarifies this section. Omit completely for abstract topics.',
     };
+  }
+  if (hasEmbeddedImages || includeImages) {
     sectionProperties.imageCaption = {
       type: Type.STRING,
       description: 'Concise 1-sentence caption explaining what the requested image shows.',
@@ -208,11 +243,25 @@ function normalizeRawBlock(raw: unknown): StudyNoteBlock | null {
   return fallbackText ? { type: 'paragraph', text: fallbackText } : null;
 }
 
-export function normalizeRawStudyNoteResponse(
+interface RawChunkHintRecord {
+  sectionIndexOffset: number; // local section index within chunk
+  sectionHeading: string;
+  sectionDocImageId?: string;
+  sectionImageQuery?: string;
+  sectionImageCaption?: string;
+  blockHints: Array<{
+    blockIndex: number;
+    documentImageId?: string;
+    imageQuery?: string;
+    imageCaption?: string;
+  }>;
+}
+
+export function normalizeChunkAndExtractHints(
   rawJson: unknown,
   fallbackTitle: string,
   allowedSourceFiles: Set<string>
-): StudyNote {
+): { note: StudyNote; hints: RawChunkHintRecord[] } {
   if (!rawJson || typeof rawJson !== 'object') {
     throw new GeminiUpstreamError('Gemini returned an invalid note payload.', 502);
   }
@@ -220,6 +269,8 @@ export function normalizeRawStudyNoteResponse(
   const rawSections = Array.isArray(raw.sections) ? raw.sections : [];
 
   const sections: StudyNoteSection[] = [];
+  const hints: RawChunkHintRecord[] = [];
+
   for (const rawSec of rawSections) {
     if (!rawSec || typeof rawSec !== 'object') continue;
     const sec = rawSec as Record<string, unknown>;
@@ -229,10 +280,34 @@ export function normalizeRawStudyNoteResponse(
     const rawLevel = Number(sec.level);
     const level: 1 | 2 | 3 = rawLevel === 1 ? 1 : rawLevel === 3 ? 3 : 2;
     const rawBlocks = Array.isArray(sec.blocks) ? sec.blocks : [];
-    const blocks = rawBlocks
-      .map((b) => normalizeRawBlock(b))
-      .filter((b): b is StudyNoteBlock => b !== null)
-      .slice(0, 150);
+
+    const blocks: StudyNoteBlock[] = [];
+    const blockHints: RawChunkHintRecord['blockHints'] = [];
+
+    for (const rawBlk of rawBlocks) {
+      const normalized = normalizeRawBlock(rawBlk);
+      if (!normalized) continue;
+      const keptIdx = blocks.length;
+      blocks.push(normalized);
+
+      if (rawBlk && typeof rawBlk === 'object') {
+        const blkObj = rawBlk as Record<string, unknown>;
+        const documentImageId = sanitizeString(blkObj.documentImageId, 120) || undefined;
+        const imageQuery = sanitizeString(blkObj.imageQuery, 120) || undefined;
+        const imageCaption = sanitizeString(blkObj.imageCaption, 300) || undefined;
+        if (documentImageId || imageQuery) {
+          blockHints.push({
+            blockIndex: keptIdx,
+            documentImageId,
+            imageQuery,
+            imageCaption,
+          });
+        }
+      }
+
+      if (blocks.length >= 220) break;
+    }
+
     if (blocks.length === 0) continue;
 
     const rawRefs = Array.isArray(sec.sourceRefs) ? sec.sourceRefs : [];
@@ -256,12 +331,28 @@ export function normalizeRawStudyNoteResponse(
       })
       .slice(0, 30);
 
+    const localSecIdx = sections.length;
     sections.push({
       heading,
       level,
       blocks,
       ...(sourceRefs.length > 0 ? { sourceRefs } : {}),
     });
+
+    const sectionDocImageId = sanitizeString(sec.documentImageId, 120) || undefined;
+    const sectionImageQuery = sanitizeString(sec.imageQuery, 120) || undefined;
+    const sectionImageCaption = sanitizeString(sec.imageCaption, 300) || undefined;
+
+    if (sectionDocImageId || sectionImageQuery || blockHints.length > 0) {
+      hints.push({
+        sectionIndexOffset: localSecIdx,
+        sectionHeading: heading,
+        sectionDocImageId,
+        sectionImageQuery,
+        sectionImageCaption,
+        blockHints,
+      });
+    }
   }
 
   const summary = sanitizeString(raw.summary, 6_000) || undefined;
@@ -272,7 +363,7 @@ export function normalizeRawStudyNoteResponse(
         .slice(0, 40)
     : undefined;
 
-  return studyNoteSchema.parse({
+  const note = studyNoteSchema.parse({
     version: 1,
     title: sanitizeString(raw.title, 180) || fallbackTitle,
     subject: sanitizeString(raw.subject, 120) || undefined,
@@ -280,34 +371,31 @@ export function normalizeRawStudyNoteResponse(
     summary,
     reviewPoints: reviewPoints && reviewPoints.length > 0 ? reviewPoints : undefined,
   });
+
+  return { note, hints };
 }
 
-function extractSectionImageHints(rawJson: unknown): Map<string, { imageQuery: string; imageCaption?: string }> {
-  const hints = new Map<string, { imageQuery: string; imageCaption?: string }>();
-  if (!rawJson || typeof rawJson !== 'object') return hints;
-  const rawSections = Array.isArray((rawJson as Record<string, unknown>).sections)
-    ? ((rawJson as Record<string, unknown>).sections as unknown[])
-    : [];
-
-  for (const rawSec of rawSections) {
-    if (!rawSec || typeof rawSec !== 'object') continue;
-    const sec = rawSec as Record<string, unknown>;
-    const heading = sanitizeString(sec.heading, 240);
-    const imageQuery = sanitizeString(sec.imageQuery, 100);
-    const imageCaption = sanitizeString(sec.imageCaption, 300) || undefined;
-    if (heading && imageQuery) {
-      hints.set(heading, { imageQuery, imageCaption });
-    }
-  }
-  return hints;
+export function normalizeRawStudyNoteResponse(
+  rawJson: unknown,
+  fallbackTitle: string,
+  allowedSourceFiles: Set<string>
+): StudyNote {
+  return normalizeChunkAndExtractHints(rawJson, fallbackTitle, allowedSourceFiles).note;
 }
 
-function summarizeSectionBlocks(section: StudyNoteSection): string {
-  for (const block of section.blocks) {
-    if (block.type === 'paragraph' || block.type === 'callout') return block.text;
+function summarizeBlockOrSection(block: StudyNoteBlock | undefined, section: StudyNoteSection): string {
+  if (block) {
     if (block.type === 'definition') return `${block.term}: ${block.explanation}`;
+    if (block.type === 'paragraph' || block.type === 'callout') return block.text;
     if (block.type === 'bulletList' || block.type === 'numberedList') {
       return block.items.slice(0, 3).join('; ');
+    }
+  }
+  for (const b of section.blocks) {
+    if (b.type === 'paragraph' || b.type === 'callout') return b.text;
+    if (b.type === 'definition') return `${b.term}: ${b.explanation}`;
+    if (b.type === 'bulletList' || b.type === 'numberedList') {
+      return b.items.slice(0, 3).join('; ');
     }
   }
   return section.heading;
@@ -317,9 +405,11 @@ export function buildSystemInstruction(input: {
   formattingProfile: FormattingProfileJson;
   translateToEnglish: boolean;
   includeImages: boolean;
+  hasEmbeddedImages?: boolean;
   customInstructions?: string;
 }): string {
   const isDefaultStudyNotes = input.formattingProfile.name === 'Default Study Notes';
+  const hasEmbeddedImages = Boolean(input.hasEmbeddedImages);
   const safeCustomInstructions = input.customInstructions
     ? sanitizePromptDelimiterText(input.customInstructions, 1500)
     : '';
@@ -332,9 +422,14 @@ export function buildSystemInstruction(input: {
     'Do not invent external facts, claims, or examples that are not supported by the source material. If part of the source is unclear or incomplete, mark it with a short callout for student review.',
     'MANDATORY LOSSLESS COVERAGE RULE (ZERO OMISSIONS): Convert 100% of <source_material> into complete study notes without dropping ANY numbered or lettered section (e.g. I, II, III, IV, V, VI; A, B, C), subsection, heading, table, table row, list item, worked example, or "Remember:" / "Important:" / "Difference to remember:" callout.',
     'TABLE & LIST RETENTION RULE: (1) For term/factor tables (such as "Factor | Meaning | Examples" or SWOT categories), emit every single row as a definition block containing BOTH the complete meaning AND examples (or as a complete table block) — NEVER output a bare list of term or category names without their descriptions and examples. (2) For comparison, decision, or mapping tables (such as "Opportunities vs. Possible Challenges" or "Your Characteristics -> Possible Career Paths"), preserve EVERY row and column using structured table blocks with **bolded** key phrases inside cells. (3) Preserve every action list, tip list, and "Example:" paragraph intact.',
+    hasEmbeddedImages
+      ? 'EMBEDDED DOCUMENT IMAGES RULE: The original document contains embedded images marked inline as [Embedded Image: img_K.ext (...)] and listed under <embedded_document_images>. For every embedded image relevant to the notes, set documentImageId (e.g. "img_1.png") and a short imageCaption directly on the matching definition, paragraph, or callout block (or on the section if it illustrates the whole topic). Include ALL relevant embedded images from the source material without any cap.'
+      : '',
     input.includeImages
-      ? 'STRICT TOPIC IMAGES RULE: You may optionally add imageQuery (1-4 word encyclopedia noun) and imageCaption on up to 3 sections ONLY when seeing what a concrete physical item, organism, anatomical structure, apparatus, historical artifact, or landmark looks like directly clarifies that section (for example: "Erlenmeyer flask", "Mitochondrion", "Parthenon"). STRICTLY OMIT imageQuery for abstract concepts, equations, code, grammar, or when unnecessary. Never invent image URLs.'
-      : 'Do NOT include or describe generated images, diagrams, or image placeholders.',
+      ? 'STRICT TOPIC IMAGES RULE: Attach imageQuery (1-4 word encyclopedia noun) and imageCaption directly on individual definition, paragraph, or callout blocks (or on sections) whenever seeing a concrete physical item, component, mechanism, organism, anatomical structure, apparatus, historical artifact, or landmark directly clarifies that term or section (for example: "Erlenmeyer flask", "Mitochondrion", "Servo motor", "Parthenon"). If the user asks for reference images next to terms, attach imageQuery to EVERY concrete visual term/definition block (no fixed cap). STRICTLY OMIT imageQuery only for purely abstract concepts, equations, or grammar. Never invent image URLs.'
+      : !hasEmbeddedImages
+        ? 'Do NOT include or describe generated images, diagrams, or image placeholders.'
+        : '',
     'Include accurate sourceRefs on each section using the exact fileName and page or slide numbers from the [Source: ...] markers when available.',
     isDefaultStudyNotes
       ? 'DEFAULT TYPOGRAPHY STRUCTURE RULE: Use structured definition blocks (term + complete explanation including examples) for term/factor explanations so terms render distinctly at 12pt bold and descriptions at 11pt under 14pt section headers in Century Gothic, while keeping comparison/mapping tables as full table blocks and preserving every list, example, and reminder.'
@@ -381,6 +476,12 @@ export function buildNotePromptForChunk(params: {
   title: string;
   formattingProfile: FormattingProfileJson;
   customInstructions?: string;
+  embeddedImages?: Array<{
+    promptId: string;
+    fileName: string;
+    sourceFileName: string;
+    contextHint?: string;
+  }>;
   chunk: { chunkIndex: number; totalChunks: number; content: string };
 }): string {
   const safeTitle = sanitizePromptDelimiterText(params.title, 180) || 'Study Notes';
@@ -394,15 +495,94 @@ export function buildNotePromptForChunk(params: {
       : 'Cover 100% of every section, subsection, table, row, list, example, reminder, and term description in the source material below without omitting any section or reducing definitions to bare terms.';
   const safeChunkContent = sanitizePromptDelimiterText(params.chunk.content);
 
+  const embeddedManifest =
+    params.embeddedImages && params.embeddedImages.length > 0
+      ? [
+          '<embedded_document_images>',
+          ...params.embeddedImages.map((img) => {
+            const safeHint = img.contextHint
+              ? ` | context: ${sanitizePromptDelimiterText(img.contextHint, 160)}`
+              : '';
+            return `- id: "${img.promptId}" (marker: ${img.fileName} from ${sanitizePromptDelimiterText(img.sourceFileName, 120)}${safeHint})`;
+          }),
+          '</embedded_document_images>',
+        ].join('\n')
+      : '';
+
   return [
     `Requested note title: ${safeTitle}`,
     profileBlock,
     ...(safeCustomInstructions
       ? [`<custom_instructions>\n${safeCustomInstructions}\n</custom_instructions>`]
       : []),
+    ...(embeddedManifest ? [embeddedManifest] : []),
     chunkContext,
     `<source_material part="${params.chunk.chunkIndex}" total_parts="${params.chunk.totalChunks}">\n${safeChunkContent}\n</source_material>`,
   ].join('\n\n');
+}
+
+interface CatalogedEmbeddedImage {
+  promptId: string;
+  meta: EmbeddedDocumentImageMeta;
+  sourceFileName: string;
+}
+
+function buildEmbeddedImageCatalog(
+  sources: readonly SourceInputForChunking[]
+): {
+  list: CatalogedEmbeddedImage[];
+  resolveId: (rawHint: string, preferredFiles?: string[]) => CatalogedEmbeddedImage | null;
+} {
+  const list: CatalogedEmbeddedImage[] = [];
+  const multipleSourcesWithImages =
+    sources.filter((s) => (s.embeddedImages?.length ?? 0) > 0).length > 1;
+
+  sources.forEach((src, srcIdx) => {
+    for (const meta of src.embeddedImages ?? []) {
+      const promptId = multipleSourcesWithImages
+        ? `s${srcIdx + 1}_${meta.fileName}`
+        : meta.fileName;
+      list.push({ promptId, meta, sourceFileName: src.fileName });
+    }
+  });
+
+  const resolveId = (
+    rawHint: string,
+    preferredFiles: string[] = []
+  ): CatalogedEmbeddedImage | null => {
+    let cleaned = rawHint.trim();
+    const markerMatch = cleaned.match(/\[Embedded Image:\s*([^\s\]()]+)/i);
+    if (markerMatch) {
+      cleaned = markerMatch[1];
+    }
+    const lower = cleaned.toLowerCase();
+    if (!lower) return null;
+
+    const preferredSet = new Set(preferredFiles.map((f) => f.toLowerCase()));
+    const rankMatches = (candidates: CatalogedEmbeddedImage[]) => {
+      if (candidates.length <= 1 || preferredSet.size === 0) return candidates[0] ?? null;
+      return (
+        candidates.find((c) => preferredSet.has(c.sourceFileName.toLowerCase())) ?? candidates[0]
+      );
+    };
+
+    const exact = list.filter(
+      (c) =>
+        c.promptId.toLowerCase() === lower ||
+        c.meta.fileName.toLowerCase() === lower ||
+        c.meta.id.toLowerCase() === lower
+    );
+    if (exact.length > 0) return rankMatches(exact);
+
+    const stripped = lower.replace(/\.(png|jpg|jpeg|gif|webp)$/i, '');
+    const fuzzy = list.filter((c) => {
+      const base = c.meta.fileName.toLowerCase().replace(/\.(png|jpg|jpeg|gif|webp)$/i, '');
+      return base === stripped || c.meta.id.toLowerCase() === stripped;
+    });
+    return fuzzy.length > 0 ? rankMatches(fuzzy) : null;
+  };
+
+  return { list, resolveId };
 }
 
 export async function generateStudyNoteWithGemini(
@@ -412,28 +592,52 @@ export async function generateStudyNoteWithGemini(
   const chunks = buildSourceChunks(input.sources);
   const allowedSourceFiles = new Set(input.sources.map((s) => s.fileName));
   const includeImages = Boolean(input.includeImages);
+  const catalog = buildEmbeddedImageCatalog(input.sources);
+  const hasEmbeddedImages = catalog.list.length > 0;
 
   const isDefaultStudyNotes = input.formattingProfile.name === 'Default Study Notes';
   const systemInstruction = buildSystemInstruction({
     formattingProfile: input.formattingProfile,
     translateToEnglish: input.translateToEnglish,
     includeImages,
+    hasEmbeddedImages,
     customInstructions: input.customInstructions,
   });
-  const responseSchema = buildStudyNoteResponseSchema(includeImages, isDefaultStudyNotes);
+  const responseSchema = buildStudyNoteResponseSchema(
+    includeImages,
+    isDefaultStudyNotes,
+    hasEmbeddedImages
+  );
 
   const chunkNotes: StudyNote[] = [];
-  const mergedImageHints = new Map<string, { imageQuery: string; imageCaption?: string }>();
+  const allHints: RawChunkHintRecord[] = [];
+  let globalSectionOffset = 0;
 
   for (const chunk of chunks) {
+    const chunkEmbeddedImages = hasEmbeddedImages
+      ? catalog.list
+          .filter(
+            (item) =>
+              chunk.sourceFiles.length === 0 ||
+              chunk.sourceFiles.includes(item.sourceFileName)
+          )
+          .map((item) => ({
+            promptId: item.promptId,
+            fileName: item.meta.fileName,
+            sourceFileName: item.sourceFileName,
+            contextHint: item.meta.contextHint,
+          }))
+      : undefined;
+
     const userPrompt = buildNotePromptForChunk({
       title: input.title,
       formattingProfile: input.formattingProfile,
       customInstructions: input.customInstructions,
+      embeddedImages: chunkEmbeddedImages,
       chunk,
     });
 
-    let parsedChunk: StudyNote | null = null;
+    let parsedChunk: { note: StudyNote; hints: RawChunkHintRecord[] } | null = null;
     let lastError: unknown = null;
 
     for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -454,18 +658,11 @@ export async function generateStudyNoteWithGemini(
         }
 
         const rawJson = JSON.parse(rawText);
-        parsedChunk = normalizeRawStudyNoteResponse(
+        parsedChunk = normalizeChunkAndExtractHints(
           rawJson,
           input.title,
           allowedSourceFiles
         );
-        if (includeImages) {
-          for (const [heading, hint] of extractSectionImageHints(rawJson)) {
-            if (!mergedImageHints.has(heading)) {
-              mergedImageHints.set(heading, hint);
-            }
-          }
-        }
         break;
       } catch (err) {
         lastError = err;
@@ -482,7 +679,15 @@ export async function generateStudyNoteWithGemini(
     if (!parsedChunk) {
       throw normalizeGeminiError(lastError);
     }
-    chunkNotes.push(parsedChunk);
+
+    chunkNotes.push(parsedChunk.note);
+    for (const h of parsedChunk.hints) {
+      allHints.push({
+        ...h,
+        sectionIndexOffset: globalSectionOffset + h.sectionIndexOffset,
+      });
+    }
+    globalSectionOffset += parsedChunk.note.sections.length;
   }
 
   let baseNote: StudyNote;
@@ -527,55 +732,193 @@ export async function generateStudyNoteWithGemini(
     });
   }
 
-  if (!includeImages || mergedImageHints.size === 0) {
+  if (!includeImages && !hasEmbeddedImages) {
     return baseNote;
   }
 
-  const imageRequests: TopicImageRequest[] = [];
-  baseNote.sections.forEach((sec, idx) => {
-    if (imageRequests.length >= MAX_TOPIC_IMAGES_PER_NOTE) return;
-    const hint = mergedImageHints.get(sec.heading);
-    if (!hint) return;
-    imageRequests.push({
-      sectionIndex: idx,
-      sectionHeading: sec.heading,
-      sectionSummaryText: summarizeSectionBlocks(sec),
-      imageQuery: hint.imageQuery,
-      imageCaption: hint.imageCaption,
+  // Map resolved image payloads per insertion slot: key = `${secIdx}:section` or `${secIdx}:${blkIdx}`
+  const resolvedBySlot = new Map<
+    string,
+    { secIdx: number; afterBlockIdx: number; block: StudyNoteBlock }
+  >();
+  const topicRequests: TopicImageRequest[] = [];
+
+  for (const hint of allHints) {
+    const secIdx = hint.sectionIndexOffset;
+    const section = baseNote.sections[secIdx];
+    if (!section) continue;
+    const preferredFiles = (section.sourceRefs ?? []).map((r) => r.fileName);
+
+    // 1. Block-level hints (per-term / per-paragraph / per-callout)
+    for (const blkHint of hint.blockHints) {
+      const targetBlock = section.blocks[blkHint.blockIndex];
+      if (!targetBlock) continue;
+      const slotKey = `${secIdx}:${blkHint.blockIndex}`;
+
+      if (hasEmbeddedImages && blkHint.documentImageId) {
+        const matched = catalog.resolveId(blkHint.documentImageId, preferredFiles);
+        if (matched) {
+          resolvedBySlot.set(slotKey, {
+            secIdx,
+            afterBlockIdx: blkHint.blockIndex,
+            block: {
+              type: 'image',
+              src: matched.meta.url,
+              alt: matched.meta.contextHint || `${section.heading} reference figure`,
+              ...(blkHint.imageCaption
+                ? { caption: blkHint.imageCaption }
+                : matched.meta.contextHint
+                  ? { caption: matched.meta.contextHint }
+                  : {}),
+            },
+          });
+          continue;
+        }
+      }
+
+      if (includeImages && blkHint.imageQuery) {
+        topicRequests.push({
+          targetKey: slotKey,
+          sectionIndex: secIdx,
+          sectionHeading: section.heading,
+          sectionSummaryText: summarizeBlockOrSection(targetBlock, section),
+          imageQuery: blkHint.imageQuery,
+          imageCaption: blkHint.imageCaption,
+        });
+      }
+    }
+
+    // 2. Section-level hint fallback
+    const sectionSlotKey = `${secIdx}:section`;
+    const sectionInsertIdx = Math.min(0, section.blocks.length - 1);
+    if (hasEmbeddedImages && hint.sectionDocImageId) {
+      const matched = catalog.resolveId(hint.sectionDocImageId, preferredFiles);
+      if (matched) {
+        resolvedBySlot.set(sectionSlotKey, {
+          secIdx,
+          afterBlockIdx: sectionInsertIdx,
+          block: {
+            type: 'image',
+            src: matched.meta.url,
+            alt: matched.meta.contextHint || section.heading,
+            ...(hint.sectionImageCaption
+              ? { caption: hint.sectionImageCaption }
+              : matched.meta.contextHint
+                ? { caption: matched.meta.contextHint }
+                : {}),
+          },
+        });
+        continue;
+      }
+    }
+
+    if (includeImages && hint.sectionImageQuery) {
+      topicRequests.push({
+        targetKey: sectionSlotKey,
+        sectionIndex: secIdx,
+        sectionHeading: section.heading,
+        sectionSummaryText: summarizeBlockOrSection(undefined, section),
+        imageQuery: hint.sectionImageQuery,
+        imageCaption: hint.sectionImageCaption,
+      });
+    }
+  }
+
+  // Resolve Wikimedia topic image queries without artificial cap
+  if (includeImages && topicRequests.length > 0) {
+    let resolvedTopics: Map<string, { src: string; alt: string; caption?: string }>;
+
+    if (input.resolveImagesByTarget) {
+      resolvedTopics = await input.resolveImagesByTarget({
+        noteTitle: baseNote.title,
+        subject: baseNote.subject,
+        requests: topicRequests,
+        ai,
+        model,
+      });
+    } else if (input.resolveImages) {
+      // Legacy section-level resolver support for existing unit test mocks
+      const legacyMap = await input.resolveImages({
+        noteTitle: baseNote.title,
+        subject: baseNote.subject,
+        requests: topicRequests,
+        ai,
+        model,
+      });
+      resolvedTopics = new Map();
+      for (const req of topicRequests) {
+        const hit = legacyMap.get(req.sectionIndex);
+        const key = req.targetKey ?? `section:${req.sectionIndex}`;
+        if (hit && !resolvedTopics.has(key)) {
+          resolvedTopics.set(key, hit);
+        }
+      }
+    } else {
+      resolvedTopics = await resolveTopicImagesByTarget({
+        noteTitle: baseNote.title,
+        subject: baseNote.subject,
+        requests: topicRequests,
+        ai,
+        model,
+      });
+    }
+
+    for (const req of topicRequests) {
+      const slotKey = req.targetKey ?? `${req.sectionIndex}:section`;
+      if (resolvedBySlot.has(slotKey)) continue;
+      const hit = resolvedTopics.get(slotKey);
+      if (!hit) continue;
+
+      const isSectionSlot = slotKey.endsWith(':section');
+      const blkIdx = isSectionSlot
+        ? 0
+        : Number(slotKey.split(':')[1] ?? 0);
+
+      resolvedBySlot.set(slotKey, {
+        secIdx: req.sectionIndex,
+        afterBlockIdx: Number.isFinite(blkIdx) ? blkIdx : 0,
+        block: {
+          type: 'image',
+          src: hit.src,
+          alt: hit.alt,
+          ...(hit.caption ? { caption: hit.caption } : {}),
+        },
+      });
+    }
+  }
+
+  if (resolvedBySlot.size === 0) {
+    return baseNote;
+  }
+
+  const slotsBySection = new Map<number, Map<number, StudyNoteBlock[]>>();
+  for (const entry of resolvedBySlot.values()) {
+    let secSlots = slotsBySection.get(entry.secIdx);
+    if (!secSlots) {
+      secSlots = new Map();
+      slotsBySection.set(entry.secIdx, secSlots);
+    }
+    const list = secSlots.get(entry.afterBlockIdx) ?? [];
+    list.push(entry.block);
+    secSlots.set(entry.afterBlockIdx, list);
+  }
+
+  const sectionsWithImages = baseNote.sections.map((section, secIdx) => {
+    const secSlots = slotsBySection.get(secIdx);
+    if (!secSlots || secSlots.size === 0) return section;
+
+    const nextBlocks: StudyNoteBlock[] = [];
+    section.blocks.forEach((blk, blkIdx) => {
+      nextBlocks.push(blk);
+      const attachedImages = secSlots.get(blkIdx);
+      if (attachedImages) {
+        nextBlocks.push(...attachedImages);
+      }
     });
-  });
 
-  if (imageRequests.length === 0) {
-    return baseNote;
-  }
-
-  const resolver = input.resolveImages ?? resolveTopicImages;
-  const resolvedImages = await resolver({
-    noteTitle: baseNote.title,
-    subject: baseNote.subject,
-    requests: imageRequests,
-    ai,
-    model,
-  });
-
-  if (resolvedImages.size === 0) {
-    return baseNote;
-  }
-
-  const sectionsWithImages = baseNote.sections.map((section, idx) => {
-    const img = resolvedImages.get(idx);
-    if (!img) return section;
-    const blocks = [...section.blocks];
-    const insertAt = Math.min(1, blocks.length);
-    blocks.splice(insertAt, 0, {
-      type: 'image',
-      src: img.src,
-      alt: img.alt,
-      ...(img.caption ? { caption: img.caption } : {}),
-    });
     return {
       ...section,
-      blocks: blocks.slice(0, 150),
+      blocks: nextBlocks.slice(0, 250),
     };
   });
 

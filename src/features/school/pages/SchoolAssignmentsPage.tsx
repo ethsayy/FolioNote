@@ -16,6 +16,11 @@ import {
   type SchoolAssignmentSortDir,
   type SchoolAssignmentStatusFilter,
 } from '../../../shared/schoolFormatters';
+import {
+  getWorkspaceCache,
+  invalidateWorkspaceCache,
+  setWorkspaceCache,
+} from '../../../lib/workspaceCache';
 import { Button } from '../../../components/ui/Button';
 import { Card, CardDescription, CardTitle } from '../../../components/ui/Card';
 import { CardSkeleton } from '../../../components/ui/Skeleton';
@@ -47,8 +52,11 @@ const ASSIGNMENT_TYPE_FILTER_OPTIONS = [
 ] as const;
 
 export function SchoolAssignmentsPage() {
-  const [data, setData] = useState<SchoolAssignmentsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const cachedAssignments = getWorkspaceCache<SchoolAssignmentsResponse>('school:assignments');
+  const [data, setData] = useState<SchoolAssignmentsResponse | null>(
+    () => cachedAssignments ?? null
+  );
+  const [loading, setLoading] = useState(() => !cachedAssignments);
   const [error, setError] = useState<string | null>(null);
 
   // Filters & sorting
@@ -73,6 +81,7 @@ export function SchoolAssignmentsPage() {
     try {
       const res = await getSchoolAssignments();
       setData(res);
+      setWorkspaceCache('school:assignments', res);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Unable to load synced Canvas assignments right now.'
@@ -90,12 +99,16 @@ export function SchoolAssignmentsPage() {
     (updated: SchoolAssignmentWithDetails, updatedConnection?: PublicLmsConnection | null) => {
       setData((prev) => {
         if (!prev) return prev;
-        return {
+        const next = {
           ...prev,
           connection: updatedConnection ?? prev.connection,
           assignments: prev.assignments.map((a) => (a.id === updated.id ? updated : a)),
         };
+        setWorkspaceCache('school:assignments', next);
+        return next;
       });
+      invalidateWorkspaceCache('school:course:');
+      invalidateWorkspaceCache('school:dashboard');
     },
     []
   );

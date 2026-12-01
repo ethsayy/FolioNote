@@ -18,6 +18,11 @@ import {
   formatModuleItemTypeLabel,
   formatSchoolDateTime,
 } from '../../../shared/schoolFormatters';
+import {
+  getWorkspaceCache,
+  invalidateWorkspaceCache,
+  setWorkspaceCache,
+} from '../../../lib/workspaceCache';
 import { Button } from '../../../components/ui/Button';
 import { Card, CardDescription, CardTitle } from '../../../components/ui/Card';
 import { CardSkeleton } from '../../../components/ui/Skeleton';
@@ -64,11 +69,19 @@ const RESOURCE_TAB_CATEGORY: Partial<Record<CourseDetailTab, SchoolResourceCateg
 
 export function SchoolCourseDetailPage() {
   const { courseId } = useParams<{ courseId: string }>();
-  const [data, setData] = useState<SchoolCourseMaterialsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const cachedCourse = courseId
+    ? getWorkspaceCache<SchoolCourseMaterialsResponse>(`school:course:${courseId}`)
+    : undefined;
+
+  const [data, setData] = useState<SchoolCourseMaterialsResponse | null>(
+    () => cachedCourse ?? null
+  );
+  const [loading, setLoading] = useState(() => !cachedCourse);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<CourseDetailTab>('syllabus');
-  const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
+  const [selectedPageId, setSelectedPageId] = useState<string | null>(
+    () => cachedCourse?.pages[0]?.id ?? null
+  );
   const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
   const [fileDownloadError, setFileDownloadError] = useState<string | null>(null);
   const [disclosureOpen, setDisclosureOpen] = useState(false);
@@ -80,11 +93,18 @@ export function SchoolCourseDetailPage() {
 
   const loadMaterials = useCallback(async () => {
     if (!courseId) return;
-    setLoading(true);
+    const cached = getWorkspaceCache<SchoolCourseMaterialsResponse>(`school:course:${courseId}`);
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const res = await getSchoolCourseMaterials(courseId);
       setData(res);
+      setWorkspaceCache(`school:course:${courseId}`, res);
       setSelectedPageId((current) =>
         current && res.pages.some((p) => p.id === current)
           ? current
@@ -94,7 +114,9 @@ export function SchoolCourseDetailPage() {
         setActiveTab((prev) => (prev === 'syllabus' ? 'assignments' : prev));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load course materials.');
+      if (!cached) {
+        setError(err instanceof Error ? err.message : 'Unable to load course materials.');
+      }
     } finally {
       setLoading(false);
     }
@@ -149,19 +171,32 @@ export function SchoolCourseDetailPage() {
     (updated: SchoolAssignmentWithDetails, updatedConnection?: PublicLmsConnection | null) => {
       setData((prev) => {
         if (!prev) return prev;
-        return {
+        const next = {
           ...prev,
           connection: updatedConnection ?? prev.connection,
           assignments: prev.assignments.map((a) => (a.id === updated.id ? updated : a)),
         };
+        if (courseId) setWorkspaceCache(`school:course:${courseId}`, next);
+        return next;
       });
+      invalidateWorkspaceCache('school:assignments');
+      invalidateWorkspaceCache('school:dashboard');
     },
-    []
+    [courseId]
   );
 
-  const handleLinksChanged = useCallback((updatedLinks: SchoolCourseNoteGroupLink[]) => {
-    setData((prev) => (prev ? { ...prev, linkedGroups: updatedLinks } : prev));
-  }, []);
+  const handleLinksChanged = useCallback(
+    (updatedLinks: SchoolCourseNoteGroupLink[]) => {
+      setData((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev, linkedGroups: updatedLinks };
+        if (courseId) setWorkspaceCache(`school:course:${courseId}`, next);
+        return next;
+      });
+      invalidateWorkspaceCache('notes-library:school-links');
+    },
+    [courseId]
+  );
 
   const handleRequireAiConsent = useCallback((assignmentId: string) => {
     setDisclosureError(null);

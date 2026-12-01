@@ -5839,27 +5839,27 @@ var require_util = __commonJS({
       };
     }
     var normalize = lruMemoize(function normalize2(aPath) {
-      var path8 = aPath;
+      var path9 = aPath;
       var url = urlParse(aPath);
       if (url) {
         if (!url.path) {
           return aPath;
         }
-        path8 = url.path;
+        path9 = url.path;
       }
-      var isAbsolute = exports.isAbsolute(path8);
+      var isAbsolute = exports.isAbsolute(path9);
       var parts = [];
       var start = 0;
       var i = 0;
       while (true) {
         start = i;
-        i = path8.indexOf("/", start);
+        i = path9.indexOf("/", start);
         if (i === -1) {
-          parts.push(path8.slice(start));
+          parts.push(path9.slice(start));
           break;
         } else {
-          parts.push(path8.slice(start, i));
-          while (i < path8.length && path8[i] === "/") {
+          parts.push(path9.slice(start, i));
+          while (i < path9.length && path9[i] === "/") {
             i++;
           }
         }
@@ -5880,15 +5880,15 @@ var require_util = __commonJS({
           }
         }
       }
-      path8 = parts.join("/");
-      if (path8 === "") {
-        path8 = isAbsolute ? "/" : ".";
+      path9 = parts.join("/");
+      if (path9 === "") {
+        path9 = isAbsolute ? "/" : ".";
       }
       if (url) {
-        url.path = path8;
+        url.path = path9;
         return urlGenerate(url);
       }
-      return path8;
+      return path9;
     });
     exports.normalize = normalize;
     function join(aRoot, aPath) {
@@ -7869,11 +7869,11 @@ var require_previous_map = __commonJS({
     var { existsSync, readFileSync, realpathSync } = __require("fs");
     var { dirname, isAbsolute, join, relative, sep } = __require("path");
     var { SourceMapConsumer, SourceMapGenerator } = require_source_map();
-    function realPath(path8) {
+    function realPath(path9) {
       try {
-        return realpathSync(path8);
+        return realpathSync(path9);
       } catch {
-        return path8;
+        return path9;
       }
     }
     function fromBase64(str) {
@@ -7936,19 +7936,19 @@ var require_previous_map = __commonJS({
           this.annotation = this.getAnnotationURL(css.substring(start, end));
         }
       }
-      loadFile(path8, cssFile, trusted) {
+      loadFile(path9, cssFile, trusted) {
         if (!trusted && !this.unsafeMap) {
-          if (!/\.map$/i.test(path8)) return void 0;
+          if (!/\.map$/i.test(path9)) return void 0;
           if (!cssFile) return void 0;
-          let rel = relative(realPath(dirname(cssFile)), realPath(path8));
+          let rel = relative(realPath(dirname(cssFile)), realPath(path9));
           if (rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {
             return void 0;
           }
         }
-        this.root = dirname(path8);
-        if (existsSync(path8)) {
-          this.mapFile = path8;
-          return readFileSync(path8, "utf-8").toString().trim();
+        this.root = dirname(path9);
+        if (existsSync(path9)) {
+          this.mapFile = path9;
+          return readFileSync(path9, "utf-8").toString().trim();
         }
       }
       loadMap(file, prev) {
@@ -8746,9 +8746,9 @@ var require_map_generator = __commonJS({
         if (typeof this.mapOpts.annotation === "string") {
           from = dirname(resolve(from, this.mapOpts.annotation));
         }
-        let path8 = relative(from, file);
-        this.memoizedPaths.set(file, path8);
-        return path8;
+        let path9 = relative(from, file);
+        this.memoizedPaths.set(file, path9);
+        return path9;
       }
       previous() {
         if (!this.previousMaps) {
@@ -8803,12 +8803,12 @@ var require_map_generator = __commonJS({
           return window.btoa(unescape(encodeURIComponent(str)));
         }
       }
-      toFileUrl(path8) {
-        let cached = this.memoizedFileURLs.get(path8);
+      toFileUrl(path9) {
+        let cached = this.memoizedFileURLs.get(path9);
         if (cached) return cached;
         if (pathToFileURL) {
-          let fileURL = pathToFileURL(path8).toString();
-          this.memoizedFileURLs.set(path8, fileURL);
+          let fileURL = pathToFileURL(path9).toString();
+          this.memoizedFileURLs.set(path9, fileURL);
           return fileURL;
         } else {
           throw new Error(
@@ -8816,14 +8816,14 @@ var require_map_generator = __commonJS({
           );
         }
       }
-      toUrl(path8) {
-        let cached = this.memoizedURLs.get(path8);
+      toUrl(path9) {
+        let cached = this.memoizedURLs.get(path9);
         if (cached) return cached;
         if (sep === "\\") {
-          path8 = path8.replace(/\\/g, "/");
+          path9 = path9.replace(/\\/g, "/");
         }
-        let url = encodeURI(path8).replace(/[#?]/g, encodeURIComponent);
-        this.memoizedURLs.set(path8, url);
+        let url = encodeURI(path9).replace(/[#?]/g, encodeURIComponent);
+        this.memoizedURLs.set(path9, url);
         return url;
       }
     };
@@ -12683,14 +12683,24 @@ function classifySupabaseError(context, err) {
 }
 
 // src/server/db/supabaseRepo.ts
+var SESSION_CACHE_TTL_MS = 5e3;
+var SESSION_CACHE_MAX_ENTRIES = 500;
 var SupabaseAuthRepository = class {
   constructor(supabaseUrl, serviceRoleKey) {
+    this.sessionCache = /* @__PURE__ */ new Map();
     this.client = createClient(supabaseUrl, serviceRoleKey, {
       auth: {
         persistSession: false,
         autoRefreshToken: false
       }
     });
+  }
+  evictUserSessionsFromCache(userId) {
+    for (const [key, entry] of this.sessionCache.entries()) {
+      if (entry.value.user.id === userId) {
+        this.sessionCache.delete(key);
+      }
+    }
   }
   async runAuthQuery(context, fn) {
     try {
@@ -12812,6 +12822,7 @@ var SupabaseAuthRepository = class {
       if (error) {
         throw classifySupabaseError("Failed to update theme", error);
       }
+      this.evictUserSessionsFromCache(userId);
       return {
         userId: data.user_id,
         theme: data.theme,
@@ -12840,6 +12851,14 @@ var SupabaseAuthRepository = class {
     });
   }
   async findActiveSessionWithUser(tokenHash) {
+    const cached = this.sessionCache.get(tokenHash);
+    if (cached) {
+      const expiresAtMs = Date.parse(cached.value.session.expiresAt);
+      if (Date.now() - cached.cachedAt <= SESSION_CACHE_TTL_MS && Number.isFinite(expiresAtMs) && expiresAtMs > Date.now()) {
+        return cached.value;
+      }
+      this.sessionCache.delete(tokenHash);
+    }
     return this.runAuthQuery("Failed to validate session", async () => {
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const { data: sessionRow, error: sessionErr } = await this.client.from("sessions").select("id, user_id, token_hash, expires_at, created_at, last_seen_at").eq("token_hash", tokenHash).gt("expires_at", nowIso).maybeSingle();
@@ -12847,16 +12866,19 @@ var SupabaseAuthRepository = class {
         throw classifySupabaseError("Failed to validate session", sessionErr);
       }
       if (!sessionRow) return null;
-      const user = await this.findUserById(sessionRow.user_id);
+      const [user, loadedProfile] = await Promise.all([
+        this.findUserById(sessionRow.user_id),
+        this.getProfile(sessionRow.user_id)
+      ]);
       if (!user || user.deletionStatus !== "active") {
         return null;
       }
-      const profile = await this.getProfile(user.id) ?? {
+      const profile = loadedProfile ?? {
         userId: user.id,
         theme: "light",
         updatedAt: user.createdAt
       };
-      return {
+      const result = {
         session: {
           id: sessionRow.id,
           userId: sessionRow.user_id,
@@ -12872,6 +12894,14 @@ var SupabaseAuthRepository = class {
         },
         profile
       };
+      if (this.sessionCache.size >= SESSION_CACHE_MAX_ENTRIES) {
+        const oldestKey = this.sessionCache.keys().next().value;
+        if (oldestKey) {
+          this.sessionCache.delete(oldestKey);
+        }
+      }
+      this.sessionCache.set(tokenHash, { value: result, cachedAt: Date.now() });
+      return result;
     });
   }
   async touchSession(sessionId) {
@@ -12881,6 +12911,7 @@ var SupabaseAuthRepository = class {
     }
   }
   async revokeSessionByTokenHash(tokenHash) {
+    this.sessionCache.delete(tokenHash);
     return this.runAuthQuery("Failed to revoke session", async () => {
       const { error } = await this.client.from("sessions").delete().eq("token_hash", tokenHash);
       if (error) {
@@ -12889,6 +12920,7 @@ var SupabaseAuthRepository = class {
     });
   }
   async revokeAllUserSessions(userId) {
+    this.evictUserSessionsFromCache(userId);
     return this.runAuthQuery("Failed to revoke user sessions", async () => {
       const { error } = await this.client.from("sessions").delete().eq("user_id", userId);
       if (error) {
@@ -12916,6 +12948,7 @@ var SupabaseAuthRepository = class {
     });
   }
   async markUserPendingDeletion(userId) {
+    this.evictUserSessionsFromCache(userId);
     return this.runAuthQuery("Failed to mark account for deletion", async () => {
       const { error } = await this.client.from("users").update({ deletion_status: "pending_deletion" }).eq("id", userId);
       if (error) {
@@ -12924,6 +12957,7 @@ var SupabaseAuthRepository = class {
     });
   }
   async purgeUserAuthData(userId) {
+    this.evictUserSessionsFromCache(userId);
     return this.runAuthQuery("Failed to purge user auth data", async () => {
       const { error: sessionsErr } = await this.client.from("sessions").delete().eq("user_id", userId);
       if (sessionsErr) {
@@ -13137,7 +13171,7 @@ var SupabaseAuthRepository = class {
 // src/server/db/workspaceRepo.ts
 import crypto2 from "node:crypto";
 import fs3 from "node:fs";
-import path4 from "node:path";
+import path5 from "node:path";
 import { createClient as createClient2 } from "@supabase/supabase-js";
 
 // src/server/ai/formattingAnalyzer.ts
@@ -13297,7 +13331,7 @@ var studyNoteBlockSchema = z2.discriminatedUnion("type", [
 var studyNoteSectionSchema = z2.object({
   heading: z2.string().trim().min(1).max(240),
   level: z2.union([z2.literal(1), z2.literal(2), z2.literal(3)]),
-  blocks: z2.array(studyNoteBlockSchema).min(1).max(150),
+  blocks: z2.array(studyNoteBlockSchema).min(1).max(250),
   sourceRefs: z2.array(studyNoteSourceRefSchema).max(30).optional()
 });
 var studyNoteSchema = z2.object({
@@ -13314,11 +13348,24 @@ var sourceSegmentInputSchema = z2.object({
   pageNumber: z2.number().int().positive().optional(),
   slideNumber: z2.number().int().positive().optional()
 });
+var embeddedDocumentImageMetaSchema = z2.object({
+  id: z2.string().trim().min(1).max(64),
+  fileName: z2.string().trim().regex(/^img_[a-zA-Z0-9_-]{1,56}\.(png|jpg|jpeg|gif|webp)$/i, "Invalid embedded asset filename."),
+  mimeType: z2.enum(["image/png", "image/jpeg", "image/gif", "image/webp"]),
+  width: z2.number().int().positive().max(12e3),
+  height: z2.number().int().positive().max(12e3),
+  contextHint: z2.string().trim().max(240).optional(),
+  url: z2.string().trim().regex(
+    /^\/api\/uploads\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/assets\/img_[a-zA-Z0-9_-]{1,56}\.(png|jpg|jpeg|gif|webp)$/i,
+    "Invalid embedded asset URL."
+  )
+});
 var generateNoteSourceInputSchema = z2.object({
   uploadId: z2.string().uuid(),
   fileName: z2.string().trim().min(1).max(255),
   text: z2.string().trim().min(1, "Source material text cannot be empty.").max(4e5),
-  segments: z2.array(sourceSegmentInputSchema).max(200).optional()
+  segments: z2.array(sourceSegmentInputSchema).max(200).optional(),
+  embeddedImages: z2.array(embeddedDocumentImageMetaSchema).max(120).optional()
 });
 var generateNotesRequestSchema = z2.object({
   title: z2.string().trim().min(1, "Note title is required.").max(160),
@@ -13710,7 +13757,187 @@ async function analyzeFormattingStyleWithGemini(input) {
 }
 
 // src/server/parsers/documentParser.ts
+import path4 from "node:path";
 import { XMLParser } from "fast-xml-parser";
+
+// src/server/parsers/embeddedImages.ts
+import zlib from "node:zlib";
+var MIN_EMBEDDED_IMAGE_DIMENSION = 16;
+var MAX_EMBEDDED_IMAGE_DIMENSION = 12e3;
+var ASSET_FILE_NAME_REGEX = /^img_[a-zA-Z0-9_-]{1,56}\.(png|jpg|jpeg|gif|webp)$/i;
+function validateAssetFileName(rawName) {
+  if (typeof rawName !== "string") return null;
+  const trimmed = rawName.trim();
+  if (!trimmed || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) {
+    return null;
+  }
+  if (!ASSET_FILE_NAME_REGEX.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+function mimeTypeFromAssetName(fileName) {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".webp")) return "image/webp";
+  return "application/octet-stream";
+}
+function isReasonableDimensions(width, height) {
+  return Number.isFinite(width) && Number.isFinite(height) && width >= MIN_EMBEDDED_IMAGE_DIMENSION && height >= MIN_EMBEDDED_IMAGE_DIMENSION && width <= MAX_EMBEDDED_IMAGE_DIMENSION && height <= MAX_EMBEDDED_IMAGE_DIMENSION;
+}
+function readPngDimensions(bytes) {
+  if (bytes.length < 24) return null;
+  const pngSig = [137, 80, 78, 71, 13, 10, 26, 10];
+  for (let i = 0; i < pngSig.length; i += 1) {
+    if (bytes[i] !== pngSig[i]) return null;
+  }
+  if (bytes.toString("ascii", 12, 16) !== "IHDR") return null;
+  const width = bytes.readUInt32BE(16);
+  const height = bytes.readUInt32BE(20);
+  return { width, height };
+}
+function readGifDimensions(bytes) {
+  if (bytes.length < 10) return null;
+  const header = bytes.toString("ascii", 0, 6);
+  if (header !== "GIF87a" && header !== "GIF89a") return null;
+  const width = bytes.readUInt16LE(6);
+  const height = bytes.readUInt16LE(8);
+  return { width, height };
+}
+function readJpegDimensions(bytes) {
+  if (bytes.length < 4) return null;
+  if (bytes[0] !== 255 || bytes[1] !== 216 || bytes[2] !== 255) return null;
+  let offset = 2;
+  while (offset + 3 < bytes.length) {
+    if (bytes[offset] !== 255) {
+      offset += 1;
+      continue;
+    }
+    while (offset < bytes.length && bytes[offset] === 255) {
+      offset += 1;
+    }
+    if (offset >= bytes.length) break;
+    const marker = bytes[offset];
+    offset += 1;
+    if (marker === 216 || marker === 217 || marker >= 208 && marker <= 215 || marker === 1) {
+      continue;
+    }
+    if (offset + 1 >= bytes.length) break;
+    const segmentLength = bytes.readUInt16BE(offset);
+    if (segmentLength < 2 || offset + segmentLength > bytes.length) break;
+    const isSof = marker >= 192 && marker <= 195 || marker >= 197 && marker <= 199 || marker >= 201 && marker <= 203 || marker >= 205 && marker <= 207;
+    if (isSof && segmentLength >= 7 && offset + 7 <= bytes.length) {
+      const height = bytes.readUInt16BE(offset + 3);
+      const width = bytes.readUInt16BE(offset + 5);
+      return { width, height };
+    }
+    offset += segmentLength;
+  }
+  return null;
+}
+function readWebpDimensions(bytes) {
+  if (bytes.length < 30) return null;
+  if (bytes.toString("ascii", 0, 4) !== "RIFF" || bytes.toString("ascii", 8, 12) !== "WEBP") {
+    return null;
+  }
+  const chunk = bytes.toString("ascii", 12, 16);
+  if (chunk === "VP8 " && bytes.length >= 30) {
+    if (bytes[23] === 157 && bytes[24] === 1 && bytes[25] === 42) {
+      const width = bytes.readUInt16LE(26) & 16383;
+      const height = bytes.readUInt16LE(28) & 16383;
+      return { width, height };
+    }
+  } else if (chunk === "VP8L" && bytes.length >= 25) {
+    if (bytes[20] === 47) {
+      const bits = bytes.readUInt32LE(21);
+      const width = (bits & 16383) + 1;
+      const height = (bits >> 14 & 16383) + 1;
+      return { width, height };
+    }
+  } else if (chunk === "VP8X" && bytes.length >= 30) {
+    const width = 1 + (bytes[24] | bytes[25] << 8 | bytes[26] << 16);
+    const height = 1 + (bytes[27] | bytes[28] << 8 | bytes[29] << 16);
+    return { width, height };
+  }
+  return null;
+}
+function inspectEmbeddedImageBytes(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 10) return null;
+  const png = readPngDimensions(bytes);
+  if (png && isReasonableDimensions(png.width, png.height)) {
+    return { mimeType: "image/png", ext: "png", width: png.width, height: png.height };
+  }
+  const jpeg = readJpegDimensions(bytes);
+  if (jpeg && isReasonableDimensions(jpeg.width, jpeg.height)) {
+    return { mimeType: "image/jpeg", ext: "jpg", width: jpeg.width, height: jpeg.height };
+  }
+  const gif = readGifDimensions(bytes);
+  if (gif && isReasonableDimensions(gif.width, gif.height)) {
+    return { mimeType: "image/gif", ext: "gif", width: gif.width, height: gif.height };
+  }
+  const webp = readWebpDimensions(bytes);
+  if (webp && isReasonableDimensions(webp.width, webp.height)) {
+    return { mimeType: "image/webp", ext: "webp", width: webp.width, height: webp.height };
+  }
+  return null;
+}
+var CRC32_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n += 1) {
+  let c = n;
+  for (let k = 0; k < 8; k += 1) {
+    c = (c & 1) !== 0 ? 3988292384 ^ c >>> 1 : c >>> 1;
+  }
+  CRC32_TABLE[n] = c >>> 0;
+}
+function crc32(buf) {
+  let crc = 4294967295;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 255] ^ crc >>> 8;
+  }
+  return (crc ^ 4294967295) >>> 0;
+}
+function pngChunk(type, data) {
+  const typeBytes = Buffer.from(type, "ascii");
+  const lenBytes = Buffer.allocUnsafe(4);
+  lenBytes.writeUInt32BE(data.length, 0);
+  const crcInput = Buffer.concat([typeBytes, data]);
+  const crcBytes = Buffer.allocUnsafe(4);
+  crcBytes.writeUInt32BE(crc32(crcInput), 0);
+  return Buffer.concat([lenBytes, typeBytes, data, crcBytes]);
+}
+function encodeRawPixelsToPng(params) {
+  const { width, height, channels, data } = params;
+  if (!isReasonableDimensions(width, height)) return null;
+  const expectedLen = width * height * channels;
+  if (data.length < expectedLen) return null;
+  const colorType = channels === 1 ? 0 : channels === 3 ? 2 : 6;
+  const ihdr = Buffer.allocUnsafe(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = colorType;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const rowStride = width * channels;
+  const rawScanlines = Buffer.allocUnsafe(height * (rowStride + 1));
+  for (let y = 0; y < height; y += 1) {
+    const destOffset = y * (rowStride + 1);
+    const srcOffset = y * rowStride;
+    rawScanlines[destOffset] = 0;
+    rawScanlines.set(data.subarray(srcOffset, srcOffset + rowStride), destOffset + 1);
+  }
+  const compressed = zlib.deflateSync(rawScanlines, { level: 6 });
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  return Buffer.concat([
+    signature,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", compressed),
+    pngChunk("IEND", Buffer.alloc(0))
+  ]);
+}
 
 // src/server/parsers/security.ts
 import path3 from "node:path";
@@ -13976,6 +14203,15 @@ async function inspectZipSafely(buffer, limits = {}) {
         throw new Error(`Archive XML entry exceeds allowed size (${entryName}).`);
       }
       return new TextDecoder("utf-8", { fatal: false }).decode(raw);
+    },
+    readBinaryEntry: async (entryName, entryLimit = maxEntryBytes) => {
+      const entry = zip.file(entryName);
+      if (!entry) return null;
+      const raw = await entry.async("uint8array");
+      if (raw.byteLength > entryLimit) {
+        throw new Error(`Archive binary entry exceeds allowed size (${entryName}).`);
+      }
+      return Buffer.from(raw);
     }
   };
 }
@@ -13985,6 +14221,8 @@ var MAX_EXTRACTED_CHARS = 4e5;
 var MAX_PDF_PARSE_PAGES = 120;
 var MAX_OCR_PAGES = 15;
 var SCANNED_PAGE_MIN_CHARS = 20;
+var MAX_EXTRACTED_IMAGES_PER_FILE = 80;
+var MAX_EXTRACTED_IMAGE_BYTES = 5 * 1024 * 1024;
 var xmlParser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: "@_",
@@ -13994,6 +14232,153 @@ var xmlParser = new XMLParser({
   // XXE hardening: disable external/entity expansion
   allowBooleanAttributes: true
 });
+function createImageCollector() {
+  const images = [];
+  const byKey = /* @__PURE__ */ new Map();
+  return {
+    register(key, bytes, contextHint) {
+      const existing = byKey.get(key);
+      if (existing) {
+        if (!existing.contextHint && contextHint) {
+          existing.contextHint = contextHint.slice(0, 200);
+        }
+        return existing;
+      }
+      if (images.length >= MAX_EXTRACTED_IMAGES_PER_FILE) {
+        return null;
+      }
+      if (!bytes || bytes.length === 0 || bytes.length > MAX_EXTRACTED_IMAGE_BYTES) {
+        return null;
+      }
+      const inspected = inspectEmbeddedImageBytes(bytes);
+      if (!inspected) {
+        return null;
+      }
+      const index = images.length + 1;
+      const id = `img_${index}`;
+      const fileName = `${id}.${inspected.ext}`;
+      const cleanHint = contextHint?.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+      const entry = {
+        id,
+        fileName,
+        mimeType: inspected.mimeType,
+        ext: inspected.ext,
+        width: inspected.width,
+        height: inspected.height,
+        ...cleanHint ? { contextHint: cleanHint } : {},
+        bytes
+      };
+      images.push(entry);
+      byKey.set(key, entry);
+      return entry;
+    },
+    list() {
+      return images;
+    }
+  };
+}
+function formatEmbeddedImageMarker(img) {
+  return img.contextHint ? `[Embedded Image: ${img.fileName} (${img.contextHint})]` : `[Embedded Image: ${img.fileName}]`;
+}
+function resolveOpenXmlRelationshipTarget(baseDir, target) {
+  const trimmed = target.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) return null;
+  if (trimmed.startsWith("/")) {
+    return path4.posix.normalize(trimmed.slice(1));
+  }
+  const joined = path4.posix.normalize(path4.posix.join(baseDir, trimmed));
+  if (joined.startsWith("..")) return null;
+  return joined;
+}
+async function readOpenXmlRelsMap(archive, relsPath, sourceDir) {
+  const map = /* @__PURE__ */ new Map();
+  if (!archive.entryNames.includes(relsPath)) return map;
+  const xml = await archive.readTextEntry(relsPath);
+  if (!xml) return map;
+  try {
+    const parsed = xmlParser.parse(xml);
+    const walkRels = (nodes) => {
+      if (!Array.isArray(nodes)) return;
+      for (const node of nodes) {
+        if (!node || typeof node !== "object") continue;
+        const rec = node;
+        if ("Relationship" in rec) {
+          const rId = getElementAttr(node, "Id");
+          const target = getElementAttr(node, "Target");
+          const targetMode = (getElementAttr(node, "TargetMode") ?? "").toLowerCase();
+          if (rId && target && targetMode !== "external") {
+            const resolved = resolveOpenXmlRelationshipTarget(sourceDir, target);
+            if (resolved) {
+              map.set(rId, resolved);
+            }
+          }
+        }
+        for (const [k, v] of Object.entries(rec)) {
+          if (k !== ":@" && Array.isArray(v)) {
+            walkRels(v);
+          }
+        }
+      }
+    };
+    walkRels(parsed);
+  } catch {
+  }
+  return map;
+}
+function collectDrawingImageRefs(nodes, inheritedHint) {
+  if (!Array.isArray(nodes)) return [];
+  const hits = [];
+  let localHint = inheritedHint;
+  for (const node of nodes) {
+    if (!node || typeof node !== "object") continue;
+    const rec = node;
+    if ("wp:docPr" in rec || "p:cNvPr" in rec) {
+      const descr = getElementAttr(node, "descr")?.trim();
+      const title = getElementAttr(node, "title")?.trim();
+      const name = getElementAttr(node, "name")?.trim();
+      const picked = descr || title || (name && !/^Picture\s+\d+$/i.test(name) ? name : "");
+      if (picked) {
+        localHint = picked;
+      }
+    }
+    if ("p:nvPicPr" in rec) {
+      for (const child of getElementChildren(node, "p:nvPicPr")) {
+        if (child && typeof child === "object" && "p:cNvPr" in child) {
+          const descr = getElementAttr(child, "descr")?.trim();
+          const title = getElementAttr(child, "title")?.trim();
+          const name = getElementAttr(child, "name")?.trim();
+          const picked = descr || title || (name && !/^Picture\s+\d+$/i.test(name) ? name : "");
+          if (picked) {
+            localHint = picked;
+          }
+        }
+      }
+    }
+  }
+  for (const node of nodes) {
+    if (!node || typeof node !== "object") continue;
+    const rec = node;
+    if ("a:blip" in rec) {
+      const embedId = getElementAttr(node, "r:embed") || getElementAttr(node, "r:link");
+      if (embedId) {
+        hits.push({ rId: embedId, hint: localHint });
+      }
+    } else if ("v:imagedata" in rec) {
+      const relId = getElementAttr(node, "r:id") || getElementAttr(node, "o:relid");
+      if (relId) {
+        const title = getElementAttr(node, "o:title")?.trim();
+        hits.push({ rId: relId, hint: title || localHint });
+      }
+    }
+    for (const [key, val] of Object.entries(rec)) {
+      if (key === ":@") continue;
+      if (Array.isArray(val)) {
+        hits.push(...collectDrawingImageRefs(val, localHint));
+      }
+    }
+  }
+  return hits;
+}
 function truncateSafely(text, warnings) {
   const normalized = text.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
   if (normalized.length > MAX_EXTRACTED_CHARS) {
@@ -14042,7 +14427,25 @@ function getElementAttr(item, attrName) {
   const value = attrs[`@_${attrName}`];
   return typeof value === "string" ? value : void 0;
 }
-function parseDocxParagraph(pItem) {
+async function resolveDocxImageMarkers(refs, archive, relsMap, collector, fallbackContext) {
+  const markers = [];
+  for (const ref of refs) {
+    const entryPath = relsMap.get(ref.rId);
+    if (!entryPath || !archive.entryNames.includes(entryPath)) continue;
+    try {
+      const bytes = await archive.readBinaryEntry(entryPath, MAX_EXTRACTED_IMAGE_BYTES);
+      if (!bytes) continue;
+      const hint = ref.hint || fallbackContext;
+      const registered = collector.register(entryPath, bytes, hint);
+      if (registered) {
+        markers.push(formatEmbeddedImageMarker(registered));
+      }
+    } catch {
+    }
+  }
+  return markers;
+}
+async function parseDocxParagraph(pItem, archive, relsMap, collector) {
   const children = getElementChildren(pItem, "w:p");
   let headingLevel = null;
   let isListItem = false;
@@ -14077,35 +14480,47 @@ function parseDocxParagraph(pItem) {
       text += collectOrderedNodeText(rec["w:sdt"]);
     }
   }
+  const cleanText = text.replace(/\s+\n/g, "\n").trim();
+  const refs = collectDrawingImageRefs(children);
+  const imageMarkers = refs.length > 0 ? await resolveDocxImageMarkers(refs, archive, relsMap, collector, cleanText.slice(0, 120)) : [];
   return {
-    text: text.replace(/\s+\n/g, "\n").trim(),
+    text: cleanText,
     headingLevel,
-    isListItem
+    isListItem,
+    imageMarkers
   };
 }
-function collectDocxCellParagraphs(nodes) {
+async function collectDocxCellParagraphs(nodes, archive, relsMap, collector) {
   const cellParagraphs = [];
   for (const node of nodes) {
     if (!node || typeof node !== "object") continue;
     const rec = node;
     if ("w:p" in rec) {
-      const p = parseDocxParagraph(node);
-      if (p.text) cellParagraphs.push(p.text);
+      const p = await parseDocxParagraph(node, archive, relsMap, collector);
+      const combined = [p.text, ...p.imageMarkers].filter(Boolean).join(" ");
+      if (combined) cellParagraphs.push(combined);
     } else if ("w:sdt" in rec) {
       const sdtChildren = getElementChildren(node, "w:sdt");
       for (const sChild of sdtChildren) {
         if (sChild && typeof sChild === "object" && "w:sdtContent" in sChild) {
-          cellParagraphs.push(...collectDocxCellParagraphs(getElementChildren(sChild, "w:sdtContent")));
+          cellParagraphs.push(
+            ...await collectDocxCellParagraphs(
+              getElementChildren(sChild, "w:sdtContent"),
+              archive,
+              relsMap,
+              collector
+            )
+          );
         }
       }
     } else if ("w:tbl" in rec) {
-      const nestedTable = parseDocxTable(node);
+      const nestedTable = await parseDocxTable(node, archive, relsMap, collector);
       if (nestedTable) cellParagraphs.push(nestedTable.replace(/\n/g, " / "));
     }
   }
   return cellParagraphs;
 }
-function parseDocxTable(tblItem) {
+async function parseDocxTable(tblItem, archive, relsMap, collector) {
   const tblChildren = getElementChildren(tblItem, "w:tbl");
   const rows = [];
   for (const child of tblChildren) {
@@ -14115,7 +14530,7 @@ function parseDocxTable(tblItem) {
     for (const trChild of trChildren) {
       const tcChildren = getElementChildren(trChild, "w:tc");
       if (tcChildren.length === 0) continue;
-      const cellParagraphs = collectDocxCellParagraphs(tcChildren);
+      const cellParagraphs = await collectDocxCellParagraphs(tcChildren, archive, relsMap, collector);
       cells.push(cellParagraphs.join(" / ").replace(/\|/g, "\\|"));
     }
     if (cells.some((c) => c.length > 0)) {
@@ -14140,6 +14555,8 @@ async function parseDocx(buffer) {
   if (!documentXml) {
     throw new Error("Could not read word/document.xml.");
   }
+  const relsMap = await readOpenXmlRelsMap(archive, "word/_rels/document.xml.rels", "word");
+  const collector = createImageCollector();
   const parsed = xmlParser.parse(documentXml);
   const docNode = parsed.find((n) => n && typeof n === "object" && "w:document" in n);
   const docChildren = getElementChildren(docNode, "w:document");
@@ -14149,24 +14566,27 @@ async function parseDocx(buffer) {
   let headings = 0;
   let tables = 0;
   let lists = 0;
-  const walkBodyNodes = (nodes) => {
+  const walkBodyNodes = async (nodes) => {
     for (const child of nodes) {
       if (!child || typeof child !== "object") continue;
       const rec = child;
       if ("w:p" in rec) {
-        const p = parseDocxParagraph(child);
-        if (!p.text) continue;
-        if (p.headingLevel) {
+        const p = await parseDocxParagraph(child, archive, relsMap, collector);
+        if (!p.text && p.imageMarkers.length === 0) continue;
+        if (p.headingLevel && p.text) {
           headings += 1;
           lines.push(`${"#".repeat(p.headingLevel)} ${p.text}`);
-        } else if (p.isListItem) {
+        } else if (p.isListItem && p.text) {
           lists += 1;
           lines.push(`- ${p.text}`);
-        } else {
+        } else if (p.text) {
           lines.push(p.text);
         }
+        if (p.imageMarkers.length > 0) {
+          lines.push(p.imageMarkers.join("\n"));
+        }
       } else if ("w:tbl" in rec) {
-        const tableMd = parseDocxTable(child);
+        const tableMd = await parseDocxTable(child, archive, relsMap, collector);
         if (tableMd) {
           tables += 1;
           lines.push(tableMd);
@@ -14174,22 +14594,42 @@ async function parseDocx(buffer) {
       } else if ("w:sdt" in rec) {
         for (const sdtChild of getElementChildren(child, "w:sdt")) {
           if (sdtChild && typeof sdtChild === "object" && "w:sdtContent" in sdtChild) {
-            walkBodyNodes(getElementChildren(sdtChild, "w:sdtContent"));
+            await walkBodyNodes(getElementChildren(sdtChild, "w:sdtContent"));
           }
         }
       }
     }
   };
-  walkBodyNodes(bodyChildren);
+  await walkBodyNodes(bodyChildren);
+  const wordMediaEntries = archive.entryNames.filter((n) => n.startsWith("word/media/"));
+  const trailingMarkers = [];
+  for (const mediaPath of wordMediaEntries) {
+    if (collector.list().length >= MAX_EXTRACTED_IMAGES_PER_FILE) break;
+    try {
+      const bytes = await archive.readBinaryEntry(mediaPath, MAX_EXTRACTED_IMAGE_BYTES);
+      if (!bytes) continue;
+      const before = collector.list().length;
+      const img = collector.register(mediaPath, bytes, path4.posix.basename(mediaPath));
+      if (img && collector.list().length > before) {
+        trailingMarkers.push(formatEmbeddedImageMarker(img));
+      }
+    } catch {
+    }
+  }
+  if (trailingMarkers.length > 0) {
+    lines.push(trailingMarkers.join("\n"));
+  }
   const text = truncateSafely(lines.join("\n\n"), warnings);
   if (!text) {
     warnings.push("No readable text content was found inside this DOCX file.");
   }
+  const extractedImages = collector.list();
   return {
     extension: ".docx",
     detectedKind: "zip_openxml",
     text,
     segments: text ? [{ label: "Document Body", text }] : [],
+    extractedImages,
     needsOcr: false,
     needsOcrPages: [],
     warnings,
@@ -14199,7 +14639,7 @@ async function parseDocx(buffer) {
       headings,
       tables,
       lists,
-      embeddedImageCount: archive.entryNames.filter((n) => n.startsWith("word/media/")).length
+      embeddedImageCount: Math.max(wordMediaEntries.length, extractedImages.length)
     }
   };
 }
@@ -14233,9 +14673,10 @@ async function parsePptx(buffer) {
   if (slideEntries.length === 0) {
     throw new Error("Invalid PPTX structure: no slides found under ppt/slides/.");
   }
-  const embeddedImageCount = archive.entryNames.filter(
-    (name) => /^ppt\/media\/.+\.(png|jpg|jpeg)$/i.test(name)
+  const rawMediaCount = archive.entryNames.filter(
+    (name) => /^ppt\/media\/.+\.(png|jpg|jpeg|gif|webp)$/i.test(name)
   ).length;
+  const collector = createImageCollector();
   const segments = [];
   let headings = 0;
   for (const slide of slideEntries) {
@@ -14243,6 +14684,24 @@ async function parsePptx(buffer) {
     if (!xml) continue;
     const parsed = xmlParser.parse(xml);
     const paragraphs = extractPptxShapeParagraphs(parsed);
+    const slideRelsPath = `ppt/slides/_rels/slide${slide.slideNumber}.xml.rels`;
+    const slideRelsMap = await readOpenXmlRelsMap(archive, slideRelsPath, "ppt/slides");
+    const slideImageRefs = collectDrawingImageRefs(parsed);
+    const slideMarkers = [];
+    const slideContext = paragraphs[0]?.slice(0, 100) || `Slide ${slide.slideNumber}`;
+    for (const ref of slideImageRefs) {
+      const targetPath = slideRelsMap.get(ref.rId);
+      if (!targetPath || !archive.entryNames.includes(targetPath)) continue;
+      try {
+        const bytes = await archive.readBinaryEntry(targetPath, MAX_EXTRACTED_IMAGE_BYTES);
+        if (!bytes) continue;
+        const img = collector.register(targetPath, bytes, ref.hint || slideContext);
+        if (img) {
+          slideMarkers.push(formatEmbeddedImageMarker(img));
+        }
+      } catch {
+      }
+    }
     const notesPath = `ppt/notesSlides/notesSlide${slide.slideNumber}.xml`;
     let notesLines = [];
     if (archive.entryNames.includes(notesPath)) {
@@ -14261,6 +14720,9 @@ async function parsePptx(buffer) {
     if (paragraphs.length > 0) {
       slideParts.push(...paragraphs);
     }
+    if (slideMarkers.length > 0) {
+      slideParts.push(...slideMarkers);
+    }
     if (notesLines.length > 0) {
       slideParts.push(`Speaker notes: ${notesLines.join(" ")}`);
     }
@@ -14271,13 +14733,15 @@ async function parsePptx(buffer) {
       text: slideText
     });
   }
+  const extractedImages = collector.list();
+  const embeddedImageCount = Math.max(rawMediaCount, extractedImages.length);
   const combined = truncateSafely(
     segments.map((s) => s.text).join("\n\n"),
     warnings
   );
   if (embeddedImageCount > 0) {
     warnings.push(
-      `Detected ${embeddedImageCount} embedded PNG/JPG image${embeddedImageCount === 1 ? "" : "s"} in slides; best-effort browser OCR can scan embedded media.`
+      `Detected ${embeddedImageCount} embedded image${embeddedImageCount === 1 ? "" : "s"} in slides${extractedImages.length > 0 ? ` (${extractedImages.length} extracted for note embedding)` : "; best-effort browser OCR can scan embedded media"}.`
     );
   }
   return {
@@ -14285,6 +14749,7 @@ async function parsePptx(buffer) {
     detectedKind: "zip_openxml",
     text: combined,
     segments,
+    extractedImages,
     needsOcr: embeddedImageCount > 0,
     needsOcrPages: [],
     warnings,
@@ -14297,6 +14762,37 @@ async function parsePptx(buffer) {
       embeddedImageCount
     }
   };
+}
+function resolvePdfPageObj(page, objId) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    }, 250);
+    try {
+      const immediate = page.objs.get(objId, (obj) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(obj ?? null);
+        }
+      });
+      if (immediate && !settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(immediate);
+      }
+    } catch {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(null);
+      }
+    }
+  });
 }
 async function parsePdf(buffer) {
   const warnings = [];
@@ -14324,7 +14820,11 @@ async function parsePdf(buffer) {
     }
     const segments = [];
     const needsOcrPages = [];
+    const collector = createImageCollector();
     let skippedOcrPages = 0;
+    const ops = pdfjs.OPS;
+    const paintImageOp = ops?.paintImageXObject ?? 85;
+    const paintJpegOp = ops?.paintJpegXObject ?? 82;
     for (let pageNum = 1; pageNum <= pagesToParse; pageNum += 1) {
       const page = await pdfDoc.getPage(pageNum);
       const content = await page.getTextContent();
@@ -14337,12 +14837,51 @@ async function parsePdf(buffer) {
           skippedOcrPages += 1;
         }
       }
+      const pageImageMarkers = [];
+      try {
+        const opList = await page.getOperatorList();
+        const seenPageObjIds = /* @__PURE__ */ new Set();
+        for (let i = 0; i < opList.fnArray.length; i += 1) {
+          if (collector.list().length >= MAX_EXTRACTED_IMAGES_PER_FILE) break;
+          const fn = opList.fnArray[i];
+          if (fn !== paintImageOp && fn !== paintJpegOp) continue;
+          const args = opList.argsArray[i];
+          const objId = Array.isArray(args) && typeof args[0] === "string" ? args[0] : null;
+          if (!objId || seenPageObjIds.has(objId)) continue;
+          seenPageObjIds.add(objId);
+          const decoded = await resolvePdfPageObj(page, objId);
+          if (!decoded || !decoded.width || !decoded.height || !decoded.data) continue;
+          const pixelCount = decoded.width * decoded.height;
+          if (pixelCount <= 0) continue;
+          const ratio = Math.round(decoded.data.length / pixelCount);
+          const channels = ratio === 4 ? 4 : ratio === 3 ? 3 : ratio === 1 ? 1 : null;
+          if (!channels) continue;
+          const pngBytes = encodeRawPixelsToPng({
+            width: decoded.width,
+            height: decoded.height,
+            channels,
+            data: new Uint8Array(decoded.data.buffer, decoded.data.byteOffset, decoded.data.byteLength)
+          });
+          if (!pngBytes) continue;
+          const registered = collector.register(
+            `pdf:${pageNum}:${objId}`,
+            pngBytes,
+            `Page ${pageNum}`
+          );
+          if (registered) {
+            pageImageMarkers.push(formatEmbeddedImageMarker(registered));
+          }
+        }
+      } catch {
+      }
+      const markerSuffix = pageImageMarkers.length > 0 ? `
+${pageImageMarkers.join("\n")}` : "";
       segments.push({
         label: `Page ${pageNum}`,
         pageNumber: pageNum,
         text: pageText ? `## Page ${pageNum}
-${pageText}` : `## Page ${pageNum}
-[Scanned or image-only page \u2014 awaiting browser OCR]`
+${pageText}${markerSuffix}` : `## Page ${pageNum}
+[Scanned or image-only page \u2014 awaiting browser OCR]${markerSuffix}`
       });
     }
     if (skippedOcrPages > 0) {
@@ -14359,11 +14898,13 @@ ${pageText}` : `## Page ${pageNum}
       segments.map((s) => s.text).join("\n\n"),
       warnings
     );
+    const extractedImages = collector.list();
     return {
       extension: ".pdf",
       detectedKind: "pdf",
       text,
       segments,
+      extractedImages,
       needsOcr: needsOcrPages.length > 0,
       needsOcrPages,
       warnings,
@@ -14373,7 +14914,7 @@ ${pageText}` : `## Page ${pageNum}
         headings: segments.length,
         tables: 0,
         lists: 0,
-        embeddedImageCount: 0
+        embeddedImageCount: extractedImages.length
       }
     };
   } finally {
@@ -14401,6 +14942,7 @@ function parsePlainOrMarkdown(buffer, extension) {
     detectedKind: "utf8_text",
     text,
     segments: text ? [{ label: extension === ".md" ? "Markdown Document" : "Plain Text", text }] : [],
+    extractedImages: [],
     needsOcr: false,
     needsOcrPages: [],
     warnings,
@@ -14438,6 +14980,7 @@ async function parseDocumentBuffer(input) {
       detectedKind: sig.detectedKind,
       text: "",
       segments: [],
+      extractedImages: [],
       needsOcr: true,
       needsOcrPages: [1],
       warnings: ["Image validated. Run best-effort browser OCR to extract text before generation."],
@@ -14850,9 +15393,9 @@ function sanitizeExtensionForStorage(ext) {
   return clean;
 }
 function resolveConfinedPath(rootDir, relativePath) {
-  const normalizedRoot = path4.resolve(rootDir);
-  const resolved = path4.resolve(normalizedRoot, relativePath);
-  if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path4.sep)) {
+  const normalizedRoot = path5.resolve(rootDir);
+  const resolved = path5.resolve(normalizedRoot, relativePath);
+  if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path5.sep)) {
     throw new Error("Blocked unsafe storage path traversal attempt.");
   }
   return resolved;
@@ -14860,8 +15403,8 @@ function resolveConfinedPath(rootDir, relativePath) {
 var LocalDevWorkspaceRepository = class {
   constructor(baseDir) {
     const resolvedBase = resolveLocalDevBaseDir(baseDir);
-    this.storeFilePath = path4.resolve(resolvedBase, "workspace-store.json");
-    this.storageRootDir = path4.resolve(resolvedBase, "storage");
+    this.storeFilePath = path5.resolve(resolvedBase, "workspace-store.json");
+    this.storageRootDir = path5.resolve(resolvedBase, "storage");
     this.data = this.load();
   }
   load() {
@@ -14880,7 +15423,7 @@ var LocalDevWorkspaceRepository = class {
     return { uploads: [], formattingProfiles: [], formattingFiles: [] };
   }
   persist() {
-    const dir = path4.dirname(this.storeFilePath);
+    const dir = path5.dirname(this.storeFilePath);
     if (!fs3.existsSync(dir)) {
       fs3.mkdirSync(dir, { recursive: true, mode: 448 });
     }
@@ -14913,7 +15456,7 @@ var LocalDevWorkspaceRepository = class {
   async createUploadIntent(input) {
     const uploadId = crypto2.randomUUID();
     const safeExt = sanitizeExtensionForStorage(input.extension);
-    const storagePath = path4.posix.join(input.userId, `${uploadId}${safeExt}`);
+    const storagePath = path5.posix.join(input.userId, `${uploadId}${safeExt}`);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const expiresAtMs = Date.now() + 10 * 60 * 1e3;
     const record = {
@@ -14958,7 +15501,7 @@ var LocalDevWorkspaceRepository = class {
     }
     const bucketRoot = resolveConfinedPath(this.storageRootDir, record.bucket);
     const targetFile = resolveConfinedPath(bucketRoot, record.storagePath);
-    fs3.mkdirSync(path4.dirname(targetFile), { recursive: true, mode: 448 });
+    fs3.mkdirSync(path5.dirname(targetFile), { recursive: true, mode: 448 });
     fs3.writeFileSync(targetFile, input.bytes, { mode: 384 });
   }
   async findUploadByIdForUser(uploadId, userId) {
@@ -15002,6 +15545,28 @@ var LocalDevWorkspaceRepository = class {
     } catch {
     }
   }
+  async saveUploadAssets(input) {
+    if (input.assets.length === 0) return;
+    const bucketRoot = resolveConfinedPath(this.storageRootDir, "source-uploads");
+    const assetsDir = resolveConfinedPath(
+      bucketRoot,
+      path5.posix.join(input.userId, "assets", input.uploadId)
+    );
+    fs3.mkdirSync(assetsDir, { recursive: true, mode: 448 });
+    for (const asset of input.assets) {
+      const safeTarget = resolveConfinedPath(assetsDir, asset.fileName);
+      fs3.writeFileSync(safeTarget, asset.bytes, { mode: 384 });
+    }
+  }
+  async readUploadAssetBytes(input) {
+    const bucketRoot = resolveConfinedPath(this.storageRootDir, "source-uploads");
+    const assetPath = resolveConfinedPath(
+      bucketRoot,
+      path5.posix.join(input.userId, "assets", input.uploadId, input.fileName)
+    );
+    if (!fs3.existsSync(assetPath)) return null;
+    return fs3.readFileSync(assetPath);
+  }
   async deleteUpload(uploadId, userId) {
     const idx = this.data.uploads.findIndex(
       (u) => u.id === uploadId && u.userId === userId && u.processingStatus !== "deleted"
@@ -15009,6 +15574,14 @@ var LocalDevWorkspaceRepository = class {
     if (idx === -1) return false;
     const record = this.data.uploads[idx];
     this.removeLocalStorageObject(record.bucket, record.storagePath);
+    try {
+      const bucketRoot = resolveConfinedPath(this.storageRootDir, "source-uploads");
+      const assetsDir = resolveConfinedPath(bucketRoot, path5.posix.join(userId, "assets", uploadId));
+      if (fs3.existsSync(assetsDir)) {
+        fs3.rmSync(assetsDir, { recursive: true, force: true });
+      }
+    } catch {
+    }
     this.data.uploads.splice(idx, 1);
     this.persist();
     return true;
@@ -15092,8 +15665,8 @@ var LocalDevWorkspaceRepository = class {
   }
   copyUploadToFormattingFile(upload, userId, profileId) {
     const fileId = crypto2.randomUUID();
-    const ext = sanitizeExtensionForStorage(path4.posix.extname(upload.storagePath));
-    const destRelPath = path4.posix.join(userId, profileId, `${fileId}${ext}`);
+    const ext = sanitizeExtensionForStorage(path5.posix.extname(upload.storagePath));
+    const destRelPath = path5.posix.join(userId, profileId, `${fileId}${ext}`);
     const srcAbs = resolveConfinedPath(
       resolveConfinedPath(this.storageRootDir, upload.bucket),
       upload.storagePath
@@ -15105,7 +15678,7 @@ var LocalDevWorkspaceRepository = class {
     if (!fs3.existsSync(srcAbs)) {
       throw new Error(`Reference upload ${upload.originalName} has no stored bytes.`);
     }
-    fs3.mkdirSync(path4.dirname(destAbs), { recursive: true, mode: 448 });
+    fs3.mkdirSync(path5.dirname(destAbs), { recursive: true, mode: 448 });
     fs3.copyFileSync(srcAbs, destAbs);
     return {
       id: fileId,
@@ -15330,10 +15903,38 @@ var SupabaseWorkspaceRepository = class {
     const arrayBuffer = await data.arrayBuffer();
     return Buffer.from(arrayBuffer);
   }
+  async saveUploadAssets(input) {
+    for (const asset of input.assets) {
+      const storagePath = `${input.userId}/assets/${input.uploadId}/${asset.fileName}`;
+      const { error } = await this.client.storage.from("source-uploads").upload(storagePath, asset.bytes, {
+        contentType: asset.mimeType,
+        upsert: true
+      });
+      if (error) {
+        throw new Error(`Failed to save embedded document asset: ${error.message}`);
+      }
+    }
+  }
+  async readUploadAssetBytes(input) {
+    const storagePath = `${input.userId}/assets/${input.uploadId}/${input.fileName}`;
+    const { data, error } = await this.client.storage.from("source-uploads").download(storagePath);
+    if (error || !data) {
+      return null;
+    }
+    const arrayBuffer = await data.arrayBuffer();
+    return Buffer.from(arrayBuffer);
+  }
   async deleteUpload(uploadId, userId) {
     const existing = await this.findUploadByIdForUser(uploadId, userId);
     if (!existing) return false;
     await this.client.storage.from(existing.bucket).remove([existing.storagePath]);
+    await purgeSupabaseBucketPrefix(
+      this.client,
+      "source-uploads",
+      `${userId}/assets/${uploadId}`,
+      []
+    ).catch(() => {
+    });
     await this.client.from("uploads").update({ processing_status: "deleted" }).eq("id", uploadId).eq("user_id", userId);
     return true;
   }
@@ -15477,7 +16078,7 @@ var SupabaseWorkspaceRepository = class {
     for (const upload of uploads) {
       const bytes = await this.readUploadBytes(upload);
       const fileId = crypto2.randomUUID();
-      const ext = sanitizeExtensionForStorage(path4.posix.extname(upload.storagePath));
+      const ext = sanitizeExtensionForStorage(path5.posix.extname(upload.storagePath));
       const destPath = `${userId}/${profileId}/${fileId}${ext}`;
       const { error: uploadErr } = await this.client.storage.from("formatting-references").upload(destPath, bytes, {
         contentType: upload.mimeType || "application/octet-stream",
@@ -15607,7 +16208,7 @@ var SupabaseWorkspaceRepository = class {
 // src/server/db/notesRepo.ts
 import crypto3 from "node:crypto";
 import fs4 from "node:fs";
-import path5 from "node:path";
+import path6 from "node:path";
 import { createClient as createClient3 } from "@supabase/supabase-js";
 
 // src/shared/tiptapSanitizer.ts
@@ -15616,10 +16217,14 @@ var ALLOWED_NOTE_IMAGE_HOSTS = /* @__PURE__ */ new Set([
   "thumb.wikimedia.org"
 ]);
 var ALLOWED_IMAGE_EXTENSIONS = /\.(png|jpg|jpeg|gif|webp)$/i;
+var PRIVATE_NOTE_ASSET_URL_REGEX = /^\/api\/(?:uploads|notes)\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/assets\/img_[a-zA-Z0-9_-]{1,56}\.(?:png|jpg|jpeg|gif|webp)$/i;
 function isAllowedNoteImageUrl(rawUrl) {
   if (typeof rawUrl !== "string") return false;
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 2048) return false;
+  if (PRIVATE_NOTE_ASSET_URL_REGEX.test(trimmed)) {
+    return true;
+  }
   let parsed;
   try {
     parsed = new URL(trimmed);
@@ -16071,9 +16676,9 @@ function normalizeGroupName(name) {
   return name.trim().toLowerCase().replace(/\s+/g, " ");
 }
 function resolveConfinedPath2(rootDir, relativePath) {
-  const normalizedRoot = path5.resolve(rootDir);
-  const resolved = path5.resolve(normalizedRoot, relativePath);
-  if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path5.sep)) {
+  const normalizedRoot = path6.resolve(rootDir);
+  const resolved = path6.resolve(normalizedRoot, relativePath);
+  if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path6.sep)) {
     throw new Error("Blocked unsafe storage path traversal attempt.");
   }
   return resolved;
@@ -16090,8 +16695,8 @@ var LocalDevNotesRepository = class {
   constructor(baseDir) {
     this.lockChain = Promise.resolve();
     const resolvedBase = resolveLocalDevBaseDir(baseDir);
-    this.storeFilePath = path5.resolve(resolvedBase, "notes-store.json");
-    this.storageRootDir = path5.resolve(resolvedBase, "storage");
+    this.storeFilePath = path6.resolve(resolvedBase, "notes-store.json");
+    this.storageRootDir = path6.resolve(resolvedBase, "storage");
     this.data = this.load();
   }
   getUtcDateKey(now = /* @__PURE__ */ new Date()) {
@@ -16129,7 +16734,7 @@ var LocalDevNotesRepository = class {
     return { groups: [], notes: [], generationUsage: [] };
   }
   persist() {
-    const dir = path5.dirname(this.storeFilePath);
+    const dir = path6.dirname(this.storeFilePath);
     if (!fs4.existsSync(dir)) {
       fs4.mkdirSync(dir, { recursive: true, mode: 448 });
     }
@@ -16340,7 +16945,7 @@ var LocalDevNotesRepository = class {
     return this.runSerialized(() => {
       const now = (/* @__PURE__ */ new Date()).toISOString();
       const record = {
-        id: crypto3.randomUUID(),
+        id: input.id ?? crypto3.randomUUID(),
         userId: input.userId,
         groupId: input.groupId,
         title: input.title,
@@ -16489,6 +17094,18 @@ var LocalDevNotesRepository = class {
         } catch {
         }
       }
+      for (const noteId of input.noteIds) {
+        try {
+          const assetsDir = resolveConfinedPath2(
+            bucketRoot,
+            path6.posix.join(input.userId, "assets", noteId)
+          );
+          if (fs4.existsSync(assetsDir)) {
+            fs4.rmSync(assetsDir, { recursive: true, force: true });
+          }
+        } catch {
+        }
+      }
       return { deletedCount };
     });
   }
@@ -16507,10 +17124,10 @@ var LocalDevNotesRepository = class {
     };
   }
   async saveDocxExport(input) {
-    const relPath = path5.posix.join(input.userId, input.noteId, `rev-${input.revision}.docx`);
+    const relPath = path6.posix.join(input.userId, input.noteId, `rev-${input.revision}.docx`);
     const bucketRoot = resolveConfinedPath2(this.storageRootDir, "note-exports");
     const targetFile = resolveConfinedPath2(bucketRoot, relPath);
-    fs4.mkdirSync(path5.dirname(targetFile), { recursive: true, mode: 448 });
+    fs4.mkdirSync(path6.dirname(targetFile), { recursive: true, mode: 448 });
     fs4.writeFileSync(targetFile, input.buffer, { mode: 384 });
     return this.runSerialized(() => {
       const note = this.data.notes.find(
@@ -16569,6 +17186,28 @@ var LocalDevNotesRepository = class {
       throw new Error("DOCX file was not found in storage. Click Retry DOCX export.");
     }
     return fs4.readFileSync(filePath);
+  }
+  async saveNoteAssets(input) {
+    if (input.assets.length === 0) return;
+    const bucketRoot = resolveConfinedPath2(this.storageRootDir, "note-exports");
+    const assetsDir = resolveConfinedPath2(
+      bucketRoot,
+      path6.posix.join(input.userId, "assets", input.noteId)
+    );
+    fs4.mkdirSync(assetsDir, { recursive: true, mode: 448 });
+    for (const asset of input.assets) {
+      const target = resolveConfinedPath2(assetsDir, asset.fileName);
+      fs4.writeFileSync(target, asset.bytes, { mode: 384 });
+    }
+  }
+  async readNoteAssetBytes(input) {
+    const bucketRoot = resolveConfinedPath2(this.storageRootDir, "note-exports");
+    const assetPath = resolveConfinedPath2(
+      bucketRoot,
+      path6.posix.join(input.userId, "assets", input.noteId, input.fileName)
+    );
+    if (!fs4.existsSync(assetPath)) return null;
+    return fs4.readFileSync(assetPath);
   }
   async purgeUserNotesData(userId) {
     await this.runSerialized(() => {
@@ -16829,6 +17468,7 @@ var SupabaseNotesRepository = class {
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const safeProfileUuid = input.formattingProfileId && uuidRegex.test(input.formattingProfileId) ? input.formattingProfileId : null;
     const { data, error } = await this.client.from("notes").insert({
+      ...input.id ? { id: input.id } : {},
       user_id: input.userId,
       group_id: input.groupId,
       title: input.title,
@@ -16858,8 +17498,10 @@ var SupabaseNotesRepository = class {
     const group = row.group_id ? await this.getGroupByIdForUser(String(row.group_id), userId) : null;
     return this.mapSupabaseNote(row, group?.name ?? null);
   }
-  async listNotesForUser(userId, filters = {}) {
-    let query = this.client.from("notes").select("*").eq("user_id", userId);
+  async listSlimNotesAndGroups(userId, filters = {}) {
+    let query = this.client.from("notes").select(
+      "id, user_id, group_id, title, subject, editor_json, source_refs_json, formatting_profile_id, formatting_profile_name, translated_to_english, docx_storage_path, docx_export_status, docx_export_error, revision, created_at, updated_at"
+    ).eq("user_id", userId);
     if (filters.groupId === "ungrouped") {
       query = query.is("group_id", null);
     } else if (filters.groupId && filters.groupId !== "all") {
@@ -16914,6 +17556,10 @@ var SupabaseNotesRepository = class {
         updatedAt: note.updatedAt
       });
     }
+    return { summaries, groups };
+  }
+  async listNotesForUser(userId, filters = {}) {
+    const { summaries } = await this.listSlimNotesAndGroups(userId, filters);
     return summaries;
   }
   async updateNoteWithRevision(input) {
@@ -16991,13 +17637,20 @@ var SupabaseNotesRepository = class {
       await this.client.storage.from("note-exports").remove(storagePaths).catch(() => {
       });
     }
+    await Promise.all(
+      ownedIds.map(
+        (noteId) => purgeSupabaseBucketPrefix(this.client, "note-exports", `${input.userId}/assets/${noteId}`, []).catch(
+          () => {
+          }
+        )
+      )
+    );
     return { deletedCount: ownedIds.length };
   }
   async getDashboardSummary(userId, dailyLimit) {
-    const [quota, allNotes, groups] = await Promise.all([
+    const [quota, { summaries: allNotes, groups }] = await Promise.all([
       this.getQuotaStatus(userId, dailyLimit),
-      this.listNotesForUser(userId, { sort: "modified" }),
-      this.listGroups(userId)
+      this.listSlimNotesAndGroups(userId, { sort: "modified" })
     ]);
     const topGroups = [...groups].filter((g) => g.noteCount > 0).sort((a, b) => b.noteCount - a.noteCount || a.name.localeCompare(b.name)).slice(0, 3);
     return {
@@ -17059,6 +17712,26 @@ var SupabaseNotesRepository = class {
     }
     return Buffer.from(await data.arrayBuffer());
   }
+  async saveNoteAssets(input) {
+    for (const asset of input.assets) {
+      const storagePath = `${input.userId}/assets/${input.noteId}/${asset.fileName}`;
+      const { error } = await this.client.storage.from("note-exports").upload(storagePath, asset.bytes, {
+        contentType: asset.mimeType,
+        upsert: true
+      });
+      if (error) {
+        throw new Error(`Failed to persist note image asset: ${error.message}`);
+      }
+    }
+  }
+  async readNoteAssetBytes(input) {
+    const storagePath = `${input.userId}/assets/${input.noteId}/${input.fileName}`;
+    const { data, error } = await this.client.storage.from("note-exports").download(storagePath);
+    if (error || !data) {
+      return null;
+    }
+    return Buffer.from(await data.arrayBuffer());
+  }
   async purgeUserNotesData(userId) {
     const { data: noteRows, error: selectErr } = await this.client.from("notes").select("docx_storage_path").eq("user_id", userId);
     if (selectErr) {
@@ -17098,13 +17771,13 @@ var SupabaseNotesRepository = class {
 // src/server/db/quizzesRepo.ts
 import crypto4 from "node:crypto";
 import fs5 from "node:fs";
-import path6 from "node:path";
+import path7 from "node:path";
 import { createClient as createClient4 } from "@supabase/supabase-js";
 var LocalDevQuizzesRepository = class {
   constructor(baseDir) {
     this.lockChain = Promise.resolve();
     const resolvedBase = resolveLocalDevBaseDir(baseDir);
-    this.storeFilePath = path6.resolve(resolvedBase, "quizzes-store.json");
+    this.storeFilePath = path7.resolve(resolvedBase, "quizzes-store.json");
     this.data = this.load();
   }
   async runSerialized(fn) {
@@ -17136,7 +17809,7 @@ var LocalDevQuizzesRepository = class {
     return { quizzes: [], attempts: [], quizUsage: [] };
   }
   persist() {
-    const dir = path6.dirname(this.storeFilePath);
+    const dir = path7.dirname(this.storeFilePath);
     if (!fs5.existsSync(dir)) {
       fs5.mkdirSync(dir, { recursive: true, mode: 448 });
     }
@@ -17584,19 +18257,30 @@ var SupabaseQuizzesRepository = class {
     return this.mapSupabaseQuiz(data);
   }
   async listQuizzesForUser(userId, filters = {}) {
-    let query = this.client.from("quizzes").select("*").eq("user_id", userId).order("created_at", { ascending: false });
+    let query = this.client.from("quizzes").select("id, user_id, title, question_count, question_types, source_note_ids, created_at").eq("user_id", userId).order("created_at", { ascending: false });
     if (filters.noteId) {
       query = query.contains("source_note_ids", [filters.noteId]);
     }
-    const [{ data: quizRows, error: quizErr }, { data: attemptRows, error: attemptErr }] = await Promise.all([
+    const [
+      { data: quizRows, error: quizErr },
+      { data: attemptRows, error: attemptErr },
+      { data: noteTitleRows }
+    ] = await Promise.all([
       query,
-      this.client.from("quiz_attempts").select("id, quiz_id, score, submitted_at").eq("user_id", userId).order("submitted_at", { ascending: false })
+      this.client.from("quiz_attempts").select("id, quiz_id, score, submitted_at").eq("user_id", userId).order("submitted_at", { ascending: false }),
+      this.client.from("notes").select("id, title").eq("user_id", userId)
     ]);
     if (quizErr) {
       throw classifySupabaseError("Failed to list quizzes", quizErr);
     }
     if (attemptErr) {
       throw classifySupabaseError("Failed to load quiz attempts", attemptErr);
+    }
+    const noteTitleMap = /* @__PURE__ */ new Map();
+    for (const row of noteTitleRows ?? []) {
+      if (row.id && row.title) {
+        noteTitleMap.set(String(row.id), String(row.title));
+      }
     }
     const attemptsByQuiz = /* @__PURE__ */ new Map();
     for (const row of attemptRows ?? []) {
@@ -17609,22 +18293,27 @@ var SupabaseQuizzesRepository = class {
       attemptsByQuiz.set(qid, list);
     }
     return (quizRows ?? []).map((raw) => {
-      const quiz = this.mapSupabaseQuiz(raw);
-      const attempts = attemptsByQuiz.get(quiz.id) ?? [];
+      const row = raw;
+      const quizId = String(row.id);
+      const sourceNoteIds = Array.isArray(row.source_note_ids) ? row.source_note_ids.map((id) => String(id)) : [];
+      const sourceNoteTitles = sourceNoteIds.map(
+        (id) => noteTitleMap.get(id) ?? "Study Note"
+      );
+      const attempts = attemptsByQuiz.get(quizId) ?? [];
       const bestScore = attempts.length > 0 ? Math.max(...attempts.map((a) => a.score)) : null;
       return {
-        id: quiz.id,
-        userId: quiz.userId,
-        title: quiz.title,
-        questionCount: quiz.questionCount,
-        questionTypes: quiz.questionTypes,
-        sourceNoteIds: quiz.sourceNoteIds,
-        sourceNoteTitles: quiz.sourceNoteTitles,
+        id: quizId,
+        userId: String(row.user_id),
+        title: String(row.title),
+        questionCount: Number(row.question_count ?? 0),
+        questionTypes: Array.isArray(row.question_types) ? row.question_types : [],
+        sourceNoteIds,
+        sourceNoteTitles,
         attemptCount: attempts.length,
         latestScore: attempts[0]?.score ?? null,
         bestScore,
         lastAttemptAt: attempts[0]?.submittedAt ?? null,
-        createdAt: quiz.createdAt
+        createdAt: String(row.created_at)
       };
     });
   }
@@ -17737,7 +18426,7 @@ var SupabaseQuizzesRepository = class {
 // src/server/db/schoolLocalDevRepo.ts
 import crypto5 from "node:crypto";
 import fs6 from "node:fs";
-import path7 from "node:path";
+import path8 from "node:path";
 
 // src/server/db/schoolRepo.ts
 var SchoolNotFoundError = class extends Error {
@@ -17789,7 +18478,7 @@ var LocalDevSchoolRepository = class {
   constructor(baseDir, resolveNotesRepo) {
     this.lockChain = Promise.resolve();
     const resolvedBase = resolveLocalDevBaseDir(baseDir);
-    this.storeFilePath = path7.resolve(resolvedBase, "school-store.json");
+    this.storeFilePath = path8.resolve(resolvedBase, "school-store.json");
     this.resolveNotesRepo = resolveNotesRepo;
     this.data = this.load();
   }
@@ -17833,7 +18522,7 @@ var LocalDevSchoolRepository = class {
     return empty;
   }
   persist() {
-    const dir = path7.dirname(this.storeFilePath);
+    const dir = path8.dirname(this.storeFilePath);
     if (!fs6.existsSync(dir)) {
       fs6.mkdirSync(dir, { recursive: true, mode: 448 });
     }
@@ -21759,6 +22448,7 @@ function createFormattingRouter(authRepo, workspaceRepo) {
 }
 
 // src/server/routes/notes.ts
+import crypto10 from "node:crypto";
 import { Router as Router4 } from "express";
 
 // src/server/ai/noteGenerator.ts
@@ -21766,7 +22456,6 @@ import { Type as Type3 } from "@google/genai";
 
 // src/server/ai/imageResolver.ts
 import { ThinkingLevel, Type as Type2 } from "@google/genai";
-var MAX_TOPIC_IMAGES_PER_NOTE = 3;
 var STOPWORDS = /* @__PURE__ */ new Set([
   "the",
   "and",
@@ -21937,51 +22626,98 @@ async function approveCandidatesWithGemini(input) {
     return new Set(input.items.map((i) => i.sectionIndex));
   }
 }
-var resolveTopicImages = async (input) => {
+var IMAGE_FETCH_CONCURRENCY = 5;
+async function runWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  async function runWorker() {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      results[currentIndex] = await worker(items[currentIndex], currentIndex);
+    }
+  }
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
+function normalizeImageQuery(query) {
+  return query.trim().toLowerCase().replace(/\s+/g, " ");
+}
+var resolveTopicImagesByTarget = async (input) => {
   const resolved = /* @__PURE__ */ new Map();
-  const boundedRequests = input.requests.filter((r) => r.imageQuery.trim().length >= 2).slice(0, MAX_TOPIC_IMAGES_PER_NOTE);
-  if (boundedRequests.length === 0) {
+  const validRequests = input.requests.filter((r) => r.imageQuery.trim().length >= 2);
+  if (validRequests.length === 0) {
     return resolved;
   }
-  const fetched = await Promise.all(
-    boundedRequests.map(async (req) => {
+  const queryGroups = /* @__PURE__ */ new Map();
+  for (const req of validRequests) {
+    const norm = normalizeImageQuery(req.imageQuery);
+    const existing = queryGroups.get(norm);
+    if (existing) {
+      existing.requests.push(req);
+    } else {
+      queryGroups.set(norm, {
+        representative: req,
+        requests: [req]
+      });
+    }
+  }
+  const groupEntries = Array.from(queryGroups.entries());
+  const fetched = await runWithConcurrency(
+    groupEntries,
+    IMAGE_FETCH_CONCURRENCY,
+    async ([normQuery, group], queryIdx) => {
       try {
-        const candidate = await fetchWikipediaCandidate(req.imageQuery);
-        return candidate ? { ...req, candidate } : null;
+        const candidate = await fetchWikipediaCandidate(group.representative.imageQuery);
+        return candidate ? { normQuery, queryIdx, group, candidate } : null;
       } catch {
         return null;
       }
-    })
+    }
   );
   const nonNull = fetched.filter((item) => item !== null);
   if (nonNull.length === 0) {
     return resolved;
   }
-  const approvedSet = input.ai && input.model ? await approveCandidatesWithGemini({
+  const approvedQueryIndices = input.ai && input.model ? await approveCandidatesWithGemini({
     noteTitle: input.noteTitle,
     subject: input.subject,
-    items: nonNull,
+    items: nonNull.map((entry) => ({
+      sectionIndex: entry.queryIdx,
+      sectionHeading: entry.group.representative.sectionHeading,
+      sectionSummaryText: entry.group.representative.sectionSummaryText,
+      imageQuery: entry.group.representative.imageQuery,
+      candidate: entry.candidate
+    })),
     ai: input.ai,
     model: input.model
-  }) : new Set(nonNull.map((item) => item.sectionIndex));
-  const seenUrls = /* @__PURE__ */ new Set();
-  const approvedItems = nonNull.filter((item) => approvedSet.has(item.sectionIndex));
-  const reachabilityResults = await Promise.all(
-    approvedItems.map(async (item) => ({
-      item,
-      reachable: await verifyImageReachable(item.candidate.imageUrl)
-    }))
+  }) : new Set(nonNull.map((entry) => entry.queryIdx));
+  const approvedEntries = nonNull.filter((entry) => approvedQueryIndices.has(entry.queryIdx));
+  if (approvedEntries.length === 0) {
+    return resolved;
+  }
+  const reachabilityResults = await runWithConcurrency(
+    approvedEntries,
+    IMAGE_FETCH_CONCURRENCY,
+    async (entry) => ({
+      entry,
+      reachable: await verifyImageReachable(entry.candidate.imageUrl)
+    })
   );
-  for (const { item, reachable } of reachabilityResults) {
+  for (const { entry, reachable } of reachabilityResults) {
     if (!reachable) continue;
-    if (seenUrls.has(item.candidate.imageUrl)) continue;
-    seenUrls.add(item.candidate.imageUrl);
-    resolved.set(item.sectionIndex, {
-      sectionIndex: item.sectionIndex,
-      src: item.candidate.imageUrl,
-      alt: item.candidate.title,
-      caption: item.imageCaption?.trim() || `${item.candidate.title}${item.candidate.description ? ` \u2014 ${item.candidate.description}` : ""}`
-    });
+    for (const req of entry.group.requests) {
+      const targetKey = req.targetKey ?? `section:${req.sectionIndex}`;
+      if (resolved.has(targetKey)) continue;
+      resolved.set(targetKey, {
+        targetKey,
+        sectionIndex: req.sectionIndex,
+        src: entry.candidate.imageUrl,
+        alt: entry.candidate.title,
+        caption: req.imageCaption?.trim() || `${entry.candidate.title}${entry.candidate.description ? ` \u2014 ${entry.candidate.description}` : ""}`
+      });
+    }
   }
   return resolved;
 };
@@ -22114,7 +22850,65 @@ function buildSourceChunks(sources, options = {}) {
 }
 
 // src/server/ai/noteGenerator.ts
-function buildStudyNoteResponseSchema(includeImages, strictDefaultMemorization = false) {
+function buildStudyNoteResponseSchema(includeImages, strictDefaultMemorization = false, hasEmbeddedImages = false) {
+  const blockProperties = {
+    type: {
+      type: Type3.STRING,
+      description: strictDefaultMemorization ? "One of: definition, bulletList, numberedList, table, callout, paragraph. Prefer definition blocks for every term, vocabulary item, or concept." : "One of: paragraph, bulletList, numberedList, definition, table, callout"
+    },
+    text: {
+      type: Type3.STRING,
+      description: strictDefaultMemorization ? "Concise, clutter-free body text when type is paragraph or callout. Wrap core recall keywords in **bold**." : "Body text when type is paragraph or callout."
+    },
+    items: {
+      type: Type3.ARRAY,
+      items: { type: Type3.STRING },
+      description: strictDefaultMemorization ? "Concise list items when type is bulletList or numberedList, wrapping key recall words in **bold**." : "List items when type is bulletList or numberedList."
+    },
+    term: {
+      type: Type3.STRING,
+      description: strictDefaultMemorization ? "Exact term, vocabulary item, formula name, or concept when type is definition (include every single term from the source without omitting minor items)." : "Key term when type is definition."
+    },
+    explanation: {
+      type: Type3.STRING,
+      description: strictDefaultMemorization ? 'Concise, clutter-free definition explanation tailored for student memorization. Strictly wrap core operative keywords and distinguishing recall phrases in **bold** markdown (e.g. "Anaerobic **breakdown** of **glucose** into **two pyruvate molecules** in the **cytosol**.").' : "Concise definition explanation when type is definition."
+    },
+    label: {
+      type: Type3.STRING,
+      description: "Short label when type is callout (e.g. Exam Tip, Formula, Review)."
+    },
+    headers: {
+      type: Type3.ARRAY,
+      items: { type: Type3.STRING },
+      description: "Column headers when type is table."
+    },
+    rows: {
+      type: Type3.ARRAY,
+      items: {
+        type: Type3.ARRAY,
+        items: { type: Type3.STRING }
+      },
+      description: "Data rows when type is table."
+    }
+  };
+  if (hasEmbeddedImages) {
+    blockProperties.documentImageId = {
+      type: Type3.STRING,
+      description: 'Exact embedded image identifier or filename (e.g. "img_1.png") from [Embedded Image: ...] markers or <embedded_document_images> that directly illustrates this specific term, definition, or paragraph.'
+    };
+  }
+  if (includeImages) {
+    blockProperties.imageQuery = {
+      type: Type3.STRING,
+      description: "Optional 1-4 word encyclopedia noun for this specific term/definition/block when seeing a concrete physical item, component, mechanism, organism, apparatus, diagram, or artifact clarifies it."
+    };
+  }
+  if (hasEmbeddedImages || includeImages) {
+    blockProperties.imageCaption = {
+      type: Type3.STRING,
+      description: "Concise 1-sentence caption for the image attached to this term or block."
+    };
+  }
   const sectionProperties = {
     heading: { type: Type3.STRING, description: "Section topic heading." },
     level: {
@@ -22125,46 +22919,7 @@ function buildStudyNoteResponseSchema(includeImages, strictDefaultMemorization =
       type: Type3.ARRAY,
       items: {
         type: Type3.OBJECT,
-        properties: {
-          type: {
-            type: Type3.STRING,
-            description: strictDefaultMemorization ? "One of: definition, bulletList, numberedList, table, callout, paragraph. Prefer definition blocks for every term, vocabulary item, or concept." : "One of: paragraph, bulletList, numberedList, definition, table, callout"
-          },
-          text: {
-            type: Type3.STRING,
-            description: strictDefaultMemorization ? "Concise, clutter-free body text when type is paragraph or callout. Wrap core recall keywords in **bold**." : "Body text when type is paragraph or callout."
-          },
-          items: {
-            type: Type3.ARRAY,
-            items: { type: Type3.STRING },
-            description: strictDefaultMemorization ? "Concise list items when type is bulletList or numberedList, wrapping key recall words in **bold**." : "List items when type is bulletList or numberedList."
-          },
-          term: {
-            type: Type3.STRING,
-            description: strictDefaultMemorization ? "Exact term, vocabulary item, formula name, or concept when type is definition (include every single term from the source without omitting minor items)." : "Key term when type is definition."
-          },
-          explanation: {
-            type: Type3.STRING,
-            description: strictDefaultMemorization ? 'Concise, clutter-free definition explanation tailored for student memorization. Strictly wrap core operative keywords and distinguishing recall phrases in **bold** markdown (e.g. "Anaerobic **breakdown** of **glucose** into **two pyruvate molecules** in the **cytosol**.").' : "Concise definition explanation when type is definition."
-          },
-          label: {
-            type: Type3.STRING,
-            description: "Short label when type is callout (e.g. Exam Tip, Formula, Review)."
-          },
-          headers: {
-            type: Type3.ARRAY,
-            items: { type: Type3.STRING },
-            description: "Column headers when type is table."
-          },
-          rows: {
-            type: Type3.ARRAY,
-            items: {
-              type: Type3.ARRAY,
-              items: { type: Type3.STRING }
-            },
-            description: "Data rows when type is table."
-          }
-        },
+        properties: blockProperties,
         required: ["type"]
       }
     },
@@ -22181,11 +22936,19 @@ function buildStudyNoteResponseSchema(includeImages, strictDefaultMemorization =
       }
     }
   };
+  if (hasEmbeddedImages) {
+    sectionProperties.documentImageId = {
+      type: Type3.STRING,
+      description: "Optional exact embedded image filename/id from [Embedded Image: ...] when an embedded source image illustrates the section broadly rather than one specific block."
+    };
+  }
   if (includeImages) {
     sectionProperties.imageQuery = {
       type: Type3.STRING,
       description: "Optional 1-4 word encyclopedia noun ONLY when seeing a concrete physical item, organism, anatomical structure, apparatus, artifact, or diagram directly clarifies this section. Omit completely for abstract topics."
     };
+  }
+  if (hasEmbeddedImages || includeImages) {
     sectionProperties.imageCaption = {
       type: Type3.STRING,
       description: "Concise 1-sentence caption explaining what the requested image shows."
@@ -22257,13 +23020,14 @@ function normalizeRawBlock(raw) {
   const fallbackText = sanitizeString(obj.text, 12e3);
   return fallbackText ? { type: "paragraph", text: fallbackText } : null;
 }
-function normalizeRawStudyNoteResponse(rawJson, fallbackTitle, allowedSourceFiles) {
+function normalizeChunkAndExtractHints(rawJson, fallbackTitle, allowedSourceFiles) {
   if (!rawJson || typeof rawJson !== "object") {
     throw new GeminiUpstreamError("Gemini returned an invalid note payload.", 502);
   }
   const raw = rawJson;
   const rawSections = Array.isArray(raw.sections) ? raw.sections : [];
   const sections = [];
+  const hints = [];
   for (const rawSec of rawSections) {
     if (!rawSec || typeof rawSec !== "object") continue;
     const sec = rawSec;
@@ -22272,7 +23036,29 @@ function normalizeRawStudyNoteResponse(rawJson, fallbackTitle, allowedSourceFile
     const rawLevel = Number(sec.level);
     const level = rawLevel === 1 ? 1 : rawLevel === 3 ? 3 : 2;
     const rawBlocks = Array.isArray(sec.blocks) ? sec.blocks : [];
-    const blocks = rawBlocks.map((b) => normalizeRawBlock(b)).filter((b) => b !== null).slice(0, 150);
+    const blocks = [];
+    const blockHints = [];
+    for (const rawBlk of rawBlocks) {
+      const normalized = normalizeRawBlock(rawBlk);
+      if (!normalized) continue;
+      const keptIdx = blocks.length;
+      blocks.push(normalized);
+      if (rawBlk && typeof rawBlk === "object") {
+        const blkObj = rawBlk;
+        const documentImageId = sanitizeString(blkObj.documentImageId, 120) || void 0;
+        const imageQuery = sanitizeString(blkObj.imageQuery, 120) || void 0;
+        const imageCaption = sanitizeString(blkObj.imageCaption, 300) || void 0;
+        if (documentImageId || imageQuery) {
+          blockHints.push({
+            blockIndex: keptIdx,
+            documentImageId,
+            imageQuery,
+            imageCaption
+          });
+        }
+      }
+      if (blocks.length >= 220) break;
+    }
     if (blocks.length === 0) continue;
     const rawRefs = Array.isArray(sec.sourceRefs) ? sec.sourceRefs : [];
     const sourceRefs = rawRefs.filter((r) => Boolean(r && typeof r === "object")).map((r) => {
@@ -22285,16 +23071,30 @@ function normalizeRawStudyNoteResponse(rawJson, fallbackTitle, allowedSourceFile
         ...slide !== void 0 ? { slide } : {}
       };
     }).slice(0, 30);
+    const localSecIdx = sections.length;
     sections.push({
       heading,
       level,
       blocks,
       ...sourceRefs.length > 0 ? { sourceRefs } : {}
     });
+    const sectionDocImageId = sanitizeString(sec.documentImageId, 120) || void 0;
+    const sectionImageQuery = sanitizeString(sec.imageQuery, 120) || void 0;
+    const sectionImageCaption = sanitizeString(sec.imageCaption, 300) || void 0;
+    if (sectionDocImageId || sectionImageQuery || blockHints.length > 0) {
+      hints.push({
+        sectionIndexOffset: localSecIdx,
+        sectionHeading: heading,
+        sectionDocImageId,
+        sectionImageQuery,
+        sectionImageCaption,
+        blockHints
+      });
+    }
   }
   const summary = sanitizeString(raw.summary, 6e3) || void 0;
   const reviewPoints = Array.isArray(raw.reviewPoints) ? raw.reviewPoints.map((p) => sanitizeString(p, 1e3)).filter(Boolean).slice(0, 40) : void 0;
-  return studyNoteSchema.parse({
+  const note = studyNoteSchema.parse({
     version: 1,
     title: sanitizeString(raw.title, 180) || fallbackTitle,
     subject: sanitizeString(raw.subject, 120) || void 0,
@@ -22302,35 +23102,28 @@ function normalizeRawStudyNoteResponse(rawJson, fallbackTitle, allowedSourceFile
     summary,
     reviewPoints: reviewPoints && reviewPoints.length > 0 ? reviewPoints : void 0
   });
+  return { note, hints };
 }
-function extractSectionImageHints(rawJson) {
-  const hints = /* @__PURE__ */ new Map();
-  if (!rawJson || typeof rawJson !== "object") return hints;
-  const rawSections = Array.isArray(rawJson.sections) ? rawJson.sections : [];
-  for (const rawSec of rawSections) {
-    if (!rawSec || typeof rawSec !== "object") continue;
-    const sec = rawSec;
-    const heading = sanitizeString(sec.heading, 240);
-    const imageQuery = sanitizeString(sec.imageQuery, 100);
-    const imageCaption = sanitizeString(sec.imageCaption, 300) || void 0;
-    if (heading && imageQuery) {
-      hints.set(heading, { imageQuery, imageCaption });
-    }
-  }
-  return hints;
-}
-function summarizeSectionBlocks(section) {
-  for (const block of section.blocks) {
-    if (block.type === "paragraph" || block.type === "callout") return block.text;
+function summarizeBlockOrSection(block, section) {
+  if (block) {
     if (block.type === "definition") return `${block.term}: ${block.explanation}`;
+    if (block.type === "paragraph" || block.type === "callout") return block.text;
     if (block.type === "bulletList" || block.type === "numberedList") {
       return block.items.slice(0, 3).join("; ");
+    }
+  }
+  for (const b of section.blocks) {
+    if (b.type === "paragraph" || b.type === "callout") return b.text;
+    if (b.type === "definition") return `${b.term}: ${b.explanation}`;
+    if (b.type === "bulletList" || b.type === "numberedList") {
+      return b.items.slice(0, 3).join("; ");
     }
   }
   return section.heading;
 }
 function buildSystemInstruction(input) {
   const isDefaultStudyNotes = input.formattingProfile.name === "Default Study Notes";
+  const hasEmbeddedImages = Boolean(input.hasEmbeddedImages);
   const safeCustomInstructions = input.customInstructions ? sanitizePromptDelimiterText(input.customInstructions, 1500) : "";
   const lines = [
     "You are an academic study-note organizer for senior high school and incoming college students.",
@@ -22341,7 +23134,8 @@ function buildSystemInstruction(input) {
     "Do not invent external facts, claims, or examples that are not supported by the source material. If part of the source is unclear or incomplete, mark it with a short callout for student review.",
     'MANDATORY LOSSLESS COVERAGE RULE (ZERO OMISSIONS): Convert 100% of <source_material> into complete study notes without dropping ANY numbered or lettered section (e.g. I, II, III, IV, V, VI; A, B, C), subsection, heading, table, table row, list item, worked example, or "Remember:" / "Important:" / "Difference to remember:" callout.',
     'TABLE & LIST RETENTION RULE: (1) For term/factor tables (such as "Factor | Meaning | Examples" or SWOT categories), emit every single row as a definition block containing BOTH the complete meaning AND examples (or as a complete table block) \u2014 NEVER output a bare list of term or category names without their descriptions and examples. (2) For comparison, decision, or mapping tables (such as "Opportunities vs. Possible Challenges" or "Your Characteristics -> Possible Career Paths"), preserve EVERY row and column using structured table blocks with **bolded** key phrases inside cells. (3) Preserve every action list, tip list, and "Example:" paragraph intact.',
-    input.includeImages ? 'STRICT TOPIC IMAGES RULE: You may optionally add imageQuery (1-4 word encyclopedia noun) and imageCaption on up to 3 sections ONLY when seeing what a concrete physical item, organism, anatomical structure, apparatus, historical artifact, or landmark looks like directly clarifies that section (for example: "Erlenmeyer flask", "Mitochondrion", "Parthenon"). STRICTLY OMIT imageQuery for abstract concepts, equations, code, grammar, or when unnecessary. Never invent image URLs.' : "Do NOT include or describe generated images, diagrams, or image placeholders.",
+    hasEmbeddedImages ? 'EMBEDDED DOCUMENT IMAGES RULE: The original document contains embedded images marked inline as [Embedded Image: img_K.ext (...)] and listed under <embedded_document_images>. For every embedded image relevant to the notes, set documentImageId (e.g. "img_1.png") and a short imageCaption directly on the matching definition, paragraph, or callout block (or on the section if it illustrates the whole topic). Include ALL relevant embedded images from the source material without any cap.' : "",
+    input.includeImages ? 'STRICT TOPIC IMAGES RULE: Attach imageQuery (1-4 word encyclopedia noun) and imageCaption directly on individual definition, paragraph, or callout blocks (or on sections) whenever seeing a concrete physical item, component, mechanism, organism, anatomical structure, apparatus, historical artifact, or landmark directly clarifies that term or section (for example: "Erlenmeyer flask", "Mitochondrion", "Servo motor", "Parthenon"). If the user asks for reference images next to terms, attach imageQuery to EVERY concrete visual term/definition block (no fixed cap). STRICTLY OMIT imageQuery only for purely abstract concepts, equations, or grammar. Never invent image URLs.' : !hasEmbeddedImages ? "Do NOT include or describe generated images, diagrams, or image placeholders." : "",
     "Include accurate sourceRefs on each section using the exact fileName and page or slide numbers from the [Source: ...] markers when available.",
     isDefaultStudyNotes ? "DEFAULT TYPOGRAPHY STRUCTURE RULE: Use structured definition blocks (term + complete explanation including examples) for term/factor explanations so terms render distinctly at 12pt bold and descriptions at 11pt under 14pt section headers in Century Gothic, while keeping comparison/mapping tables as full table blocks and preserving every list, example, and reminder." : "",
     isDefaultStudyNotes ? "EXHAUSTIVE TERM COVERAGE RULE: Extract and explain EVERY SINGLE term, factor, vocabulary word, concept, person, formula, classification, mechanism, sub-term, table row, example, and callout present anywhere in the source material. Never skip, omit, or filter out details because they seem secondary or late in the document \u2014 every section and item in the material must be included." : "",
@@ -22380,38 +23174,99 @@ function buildNotePromptForChunk(params) {
   const safeCustomInstructions = params.customInstructions ? sanitizePromptDelimiterText(params.customInstructions, 1500) : "";
   const chunkContext = params.chunk.totalChunks > 1 ? `This is part ${params.chunk.chunkIndex} of ${params.chunk.totalChunks} of the source material. Cover 100% of every section, subsection, table, row, list, example, and reminder in this part completely (never omit content or invent facts from missing parts).` : "Cover 100% of every section, subsection, table, row, list, example, reminder, and term description in the source material below without omitting any section or reducing definitions to bare terms.";
   const safeChunkContent = sanitizePromptDelimiterText(params.chunk.content);
+  const embeddedManifest = params.embeddedImages && params.embeddedImages.length > 0 ? [
+    "<embedded_document_images>",
+    ...params.embeddedImages.map((img) => {
+      const safeHint = img.contextHint ? ` | context: ${sanitizePromptDelimiterText(img.contextHint, 160)}` : "";
+      return `- id: "${img.promptId}" (marker: ${img.fileName} from ${sanitizePromptDelimiterText(img.sourceFileName, 120)}${safeHint})`;
+    }),
+    "</embedded_document_images>"
+  ].join("\n") : "";
   return [
     `Requested note title: ${safeTitle}`,
     profileBlock,
     ...safeCustomInstructions ? [`<custom_instructions>
 ${safeCustomInstructions}
 </custom_instructions>`] : [],
+    ...embeddedManifest ? [embeddedManifest] : [],
     chunkContext,
     `<source_material part="${params.chunk.chunkIndex}" total_parts="${params.chunk.totalChunks}">
 ${safeChunkContent}
 </source_material>`
   ].join("\n\n");
 }
+function buildEmbeddedImageCatalog(sources) {
+  const list = [];
+  const multipleSourcesWithImages = sources.filter((s) => (s.embeddedImages?.length ?? 0) > 0).length > 1;
+  sources.forEach((src, srcIdx) => {
+    for (const meta of src.embeddedImages ?? []) {
+      const promptId = multipleSourcesWithImages ? `s${srcIdx + 1}_${meta.fileName}` : meta.fileName;
+      list.push({ promptId, meta, sourceFileName: src.fileName });
+    }
+  });
+  const resolveId = (rawHint, preferredFiles = []) => {
+    let cleaned = rawHint.trim();
+    const markerMatch = cleaned.match(/\[Embedded Image:\s*([^\s\]()]+)/i);
+    if (markerMatch) {
+      cleaned = markerMatch[1];
+    }
+    const lower = cleaned.toLowerCase();
+    if (!lower) return null;
+    const preferredSet = new Set(preferredFiles.map((f) => f.toLowerCase()));
+    const rankMatches = (candidates) => {
+      if (candidates.length <= 1 || preferredSet.size === 0) return candidates[0] ?? null;
+      return candidates.find((c) => preferredSet.has(c.sourceFileName.toLowerCase())) ?? candidates[0];
+    };
+    const exact = list.filter(
+      (c) => c.promptId.toLowerCase() === lower || c.meta.fileName.toLowerCase() === lower || c.meta.id.toLowerCase() === lower
+    );
+    if (exact.length > 0) return rankMatches(exact);
+    const stripped = lower.replace(/\.(png|jpg|jpeg|gif|webp)$/i, "");
+    const fuzzy = list.filter((c) => {
+      const base = c.meta.fileName.toLowerCase().replace(/\.(png|jpg|jpeg|gif|webp)$/i, "");
+      return base === stripped || c.meta.id.toLowerCase() === stripped;
+    });
+    return fuzzy.length > 0 ? rankMatches(fuzzy) : null;
+  };
+  return { list, resolveId };
+}
 async function generateStudyNoteWithGemini(input) {
   const { ai, model } = getGeminiClient();
   const chunks = buildSourceChunks(input.sources);
   const allowedSourceFiles = new Set(input.sources.map((s) => s.fileName));
   const includeImages = Boolean(input.includeImages);
+  const catalog = buildEmbeddedImageCatalog(input.sources);
+  const hasEmbeddedImages = catalog.list.length > 0;
   const isDefaultStudyNotes = input.formattingProfile.name === "Default Study Notes";
   const systemInstruction = buildSystemInstruction({
     formattingProfile: input.formattingProfile,
     translateToEnglish: input.translateToEnglish,
     includeImages,
+    hasEmbeddedImages,
     customInstructions: input.customInstructions
   });
-  const responseSchema = buildStudyNoteResponseSchema(includeImages, isDefaultStudyNotes);
+  const responseSchema = buildStudyNoteResponseSchema(
+    includeImages,
+    isDefaultStudyNotes,
+    hasEmbeddedImages
+  );
   const chunkNotes = [];
-  const mergedImageHints = /* @__PURE__ */ new Map();
+  const allHints = [];
+  let globalSectionOffset = 0;
   for (const chunk of chunks) {
+    const chunkEmbeddedImages = hasEmbeddedImages ? catalog.list.filter(
+      (item) => chunk.sourceFiles.length === 0 || chunk.sourceFiles.includes(item.sourceFileName)
+    ).map((item) => ({
+      promptId: item.promptId,
+      fileName: item.meta.fileName,
+      sourceFileName: item.sourceFileName,
+      contextHint: item.meta.contextHint
+    })) : void 0;
     const userPrompt = buildNotePromptForChunk({
       title: input.title,
       formattingProfile: input.formattingProfile,
       customInstructions: input.customInstructions,
+      embeddedImages: chunkEmbeddedImages,
       chunk
     });
     let parsedChunk = null;
@@ -22432,18 +23287,11 @@ async function generateStudyNoteWithGemini(input) {
           throw new GeminiUpstreamError("Gemini returned an empty study note response.", 502);
         }
         const rawJson = JSON.parse(rawText);
-        parsedChunk = normalizeRawStudyNoteResponse(
+        parsedChunk = normalizeChunkAndExtractHints(
           rawJson,
           input.title,
           allowedSourceFiles
         );
-        if (includeImages) {
-          for (const [heading, hint] of extractSectionImageHints(rawJson)) {
-            if (!mergedImageHints.has(heading)) {
-              mergedImageHints.set(heading, hint);
-            }
-          }
-        }
         break;
       } catch (err) {
         lastError = err;
@@ -22456,7 +23304,14 @@ async function generateStudyNoteWithGemini(input) {
     if (!parsedChunk) {
       throw normalizeGeminiError(lastError);
     }
-    chunkNotes.push(parsedChunk);
+    chunkNotes.push(parsedChunk.note);
+    for (const h of parsedChunk.hints) {
+      allHints.push({
+        ...h,
+        sectionIndexOffset: globalSectionOffset + h.sectionIndexOffset
+      });
+    }
+    globalSectionOffset += parsedChunk.note.sections.length;
   }
   let baseNote;
   if (chunkNotes.length === 1) {
@@ -22485,50 +23340,158 @@ async function generateStudyNoteWithGemini(input) {
       reviewPoints: mergedReviewPoints.length > 0 ? mergedReviewPoints : void 0
     });
   }
-  if (!includeImages || mergedImageHints.size === 0) {
+  if (!includeImages && !hasEmbeddedImages) {
     return baseNote;
   }
-  const imageRequests = [];
-  baseNote.sections.forEach((sec, idx) => {
-    if (imageRequests.length >= MAX_TOPIC_IMAGES_PER_NOTE) return;
-    const hint = mergedImageHints.get(sec.heading);
-    if (!hint) return;
-    imageRequests.push({
-      sectionIndex: idx,
-      sectionHeading: sec.heading,
-      sectionSummaryText: summarizeSectionBlocks(sec),
-      imageQuery: hint.imageQuery,
-      imageCaption: hint.imageCaption
-    });
-  });
-  if (imageRequests.length === 0) {
+  const resolvedBySlot = /* @__PURE__ */ new Map();
+  const topicRequests = [];
+  for (const hint of allHints) {
+    const secIdx = hint.sectionIndexOffset;
+    const section = baseNote.sections[secIdx];
+    if (!section) continue;
+    const preferredFiles = (section.sourceRefs ?? []).map((r) => r.fileName);
+    for (const blkHint of hint.blockHints) {
+      const targetBlock = section.blocks[blkHint.blockIndex];
+      if (!targetBlock) continue;
+      const slotKey = `${secIdx}:${blkHint.blockIndex}`;
+      if (hasEmbeddedImages && blkHint.documentImageId) {
+        const matched = catalog.resolveId(blkHint.documentImageId, preferredFiles);
+        if (matched) {
+          resolvedBySlot.set(slotKey, {
+            secIdx,
+            afterBlockIdx: blkHint.blockIndex,
+            block: {
+              type: "image",
+              src: matched.meta.url,
+              alt: matched.meta.contextHint || `${section.heading} reference figure`,
+              ...blkHint.imageCaption ? { caption: blkHint.imageCaption } : matched.meta.contextHint ? { caption: matched.meta.contextHint } : {}
+            }
+          });
+          continue;
+        }
+      }
+      if (includeImages && blkHint.imageQuery) {
+        topicRequests.push({
+          targetKey: slotKey,
+          sectionIndex: secIdx,
+          sectionHeading: section.heading,
+          sectionSummaryText: summarizeBlockOrSection(targetBlock, section),
+          imageQuery: blkHint.imageQuery,
+          imageCaption: blkHint.imageCaption
+        });
+      }
+    }
+    const sectionSlotKey = `${secIdx}:section`;
+    const sectionInsertIdx = Math.min(0, section.blocks.length - 1);
+    if (hasEmbeddedImages && hint.sectionDocImageId) {
+      const matched = catalog.resolveId(hint.sectionDocImageId, preferredFiles);
+      if (matched) {
+        resolvedBySlot.set(sectionSlotKey, {
+          secIdx,
+          afterBlockIdx: sectionInsertIdx,
+          block: {
+            type: "image",
+            src: matched.meta.url,
+            alt: matched.meta.contextHint || section.heading,
+            ...hint.sectionImageCaption ? { caption: hint.sectionImageCaption } : matched.meta.contextHint ? { caption: matched.meta.contextHint } : {}
+          }
+        });
+        continue;
+      }
+    }
+    if (includeImages && hint.sectionImageQuery) {
+      topicRequests.push({
+        targetKey: sectionSlotKey,
+        sectionIndex: secIdx,
+        sectionHeading: section.heading,
+        sectionSummaryText: summarizeBlockOrSection(void 0, section),
+        imageQuery: hint.sectionImageQuery,
+        imageCaption: hint.sectionImageCaption
+      });
+    }
+  }
+  if (includeImages && topicRequests.length > 0) {
+    let resolvedTopics;
+    if (input.resolveImagesByTarget) {
+      resolvedTopics = await input.resolveImagesByTarget({
+        noteTitle: baseNote.title,
+        subject: baseNote.subject,
+        requests: topicRequests,
+        ai,
+        model
+      });
+    } else if (input.resolveImages) {
+      const legacyMap = await input.resolveImages({
+        noteTitle: baseNote.title,
+        subject: baseNote.subject,
+        requests: topicRequests,
+        ai,
+        model
+      });
+      resolvedTopics = /* @__PURE__ */ new Map();
+      for (const req of topicRequests) {
+        const hit = legacyMap.get(req.sectionIndex);
+        const key = req.targetKey ?? `section:${req.sectionIndex}`;
+        if (hit && !resolvedTopics.has(key)) {
+          resolvedTopics.set(key, hit);
+        }
+      }
+    } else {
+      resolvedTopics = await resolveTopicImagesByTarget({
+        noteTitle: baseNote.title,
+        subject: baseNote.subject,
+        requests: topicRequests,
+        ai,
+        model
+      });
+    }
+    for (const req of topicRequests) {
+      const slotKey = req.targetKey ?? `${req.sectionIndex}:section`;
+      if (resolvedBySlot.has(slotKey)) continue;
+      const hit = resolvedTopics.get(slotKey);
+      if (!hit) continue;
+      const isSectionSlot = slotKey.endsWith(":section");
+      const blkIdx = isSectionSlot ? 0 : Number(slotKey.split(":")[1] ?? 0);
+      resolvedBySlot.set(slotKey, {
+        secIdx: req.sectionIndex,
+        afterBlockIdx: Number.isFinite(blkIdx) ? blkIdx : 0,
+        block: {
+          type: "image",
+          src: hit.src,
+          alt: hit.alt,
+          ...hit.caption ? { caption: hit.caption } : {}
+        }
+      });
+    }
+  }
+  if (resolvedBySlot.size === 0) {
     return baseNote;
   }
-  const resolver = input.resolveImages ?? resolveTopicImages;
-  const resolvedImages = await resolver({
-    noteTitle: baseNote.title,
-    subject: baseNote.subject,
-    requests: imageRequests,
-    ai,
-    model
-  });
-  if (resolvedImages.size === 0) {
-    return baseNote;
+  const slotsBySection = /* @__PURE__ */ new Map();
+  for (const entry of resolvedBySlot.values()) {
+    let secSlots = slotsBySection.get(entry.secIdx);
+    if (!secSlots) {
+      secSlots = /* @__PURE__ */ new Map();
+      slotsBySection.set(entry.secIdx, secSlots);
+    }
+    const list = secSlots.get(entry.afterBlockIdx) ?? [];
+    list.push(entry.block);
+    secSlots.set(entry.afterBlockIdx, list);
   }
-  const sectionsWithImages = baseNote.sections.map((section, idx) => {
-    const img = resolvedImages.get(idx);
-    if (!img) return section;
-    const blocks = [...section.blocks];
-    const insertAt = Math.min(1, blocks.length);
-    blocks.splice(insertAt, 0, {
-      type: "image",
-      src: img.src,
-      alt: img.alt,
-      ...img.caption ? { caption: img.caption } : {}
+  const sectionsWithImages = baseNote.sections.map((section, secIdx) => {
+    const secSlots = slotsBySection.get(secIdx);
+    if (!secSlots || secSlots.size === 0) return section;
+    const nextBlocks = [];
+    section.blocks.forEach((blk, blkIdx) => {
+      nextBlocks.push(blk);
+      const attachedImages = secSlots.get(blkIdx);
+      if (attachedImages) {
+        nextBlocks.push(...attachedImages);
+      }
     });
     return {
       ...section,
-      blocks: blocks.slice(0, 150)
+      blocks: nextBlocks.slice(0, 250)
     };
   });
   return studyNoteSchema.parse({
@@ -22747,14 +23710,14 @@ function inspectRasterImage(buffer) {
   }
   return null;
 }
-function fitDimensions(width, height, maxW = 460, maxH = 340) {
+function fitDimensions(width, height, maxW = 380, maxH = 260) {
   const scale = Math.min(1, maxW / Math.max(1, width), maxH / Math.max(1, height));
   return {
     width: Math.max(40, Math.round(width * scale)),
     height: Math.max(40, Math.round(height * scale))
   };
 }
-async function buildImageParagraphs(node) {
+async function buildImageParagraphs(node, resolveImageBytes) {
   const src = typeof node.attrs?.src === "string" ? node.attrs.src : "";
   const alt = typeof node.attrs?.alt === "string" ? node.attrs.alt : "Topic reference image";
   const caption = typeof node.attrs?.caption === "string" ? node.attrs.caption.trim() : "";
@@ -22776,18 +23739,29 @@ async function buildImageParagraphs(node) {
     return [];
   }
   try {
-    const res = await fetch(src, {
-      method: "GET",
-      signal: AbortSignal.timeout(5e3),
-      headers: {
-        "User-Agent": "FolioNote/1.0 (educational-study-notes)"
+    let buf = null;
+    if (src.startsWith("/api/")) {
+      if (!resolveImageBytes) {
+        return fallbackParagraph();
       }
-    });
-    if (!res.ok) return fallbackParagraph();
-    const lenHeader = Number(res.headers.get("content-length") ?? 0);
-    if (lenHeader > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length === 0 || buf.length > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
+      buf = await resolveImageBytes(src);
+      if (!buf || buf.length === 0 || buf.length > MAX_DOCX_IMAGE_BYTES) {
+        return fallbackParagraph();
+      }
+    } else {
+      const res = await fetch(src, {
+        method: "GET",
+        signal: AbortSignal.timeout(5e3),
+        headers: {
+          "User-Agent": "FolioNote/1.0 (educational-study-notes)"
+        }
+      });
+      if (!res.ok) return fallbackParagraph();
+      const lenHeader = Number(res.headers.get("content-length") ?? 0);
+      if (lenHeader > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
+      buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0 || buf.length > MAX_DOCX_IMAGE_BYTES) return fallbackParagraph();
+    }
     const meta = inspectRasterImage(buf);
     if (!meta) return fallbackParagraph();
     const dims = fitDimensions(meta.width, meta.height);
@@ -22825,7 +23799,7 @@ async function buildImageParagraphs(node) {
     return fallbackParagraph();
   }
 }
-async function tiptapDocToDocxChildren(doc, typography) {
+async function tiptapDocToDocxChildren(doc, typography, resolveImageBytes) {
   const children = [];
   const nodes = Array.isArray(doc.content) ? doc.content : [];
   for (const node of nodes) {
@@ -22909,7 +23883,7 @@ async function tiptapDocToDocxChildren(doc, typography) {
         );
         break;
       case "image":
-        children.push(...await buildImageParagraphs(node));
+        children.push(...await buildImageParagraphs(node, resolveImageBytes));
         break;
       case "table":
         children.push(tiptapTableToDocxTable(node, typography));
@@ -22947,7 +23921,9 @@ async function generateDocxBufferFromNote(input) {
       })
     );
   }
-  children.push(...await tiptapDocToDocxChildren(input.editorJson, typography));
+  children.push(
+    ...await tiptapDocToDocxChildren(input.editorJson, typography, input.resolveImageBytes)
+  );
   const refs = input.sourceRefs ?? [];
   if (refs.length > 0) {
     children.push(
@@ -23016,6 +23992,9 @@ async function generateDocxBufferFromNote(input) {
 }
 
 // src/server/routes/notes.ts
+var UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var UPLOAD_ASSET_URL_REGEX = /^\/api\/uploads\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/assets\/(img_[a-zA-Z0-9_-]{1,56}\.(?:png|jpg|jpeg|gif|webp))$/i;
+var NOTE_ASSET_URL_REGEX = /^\/api\/notes\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/assets\/(img_[a-zA-Z0-9_-]{1,56}\.(?:png|jpg|jpeg|gif|webp))$/i;
 var generateRateLimiter = registerUserRateLimiter(new SlidingWindowRateLimiter(15, 6e4));
 function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}) {
   const router = Router4();
@@ -23107,6 +24086,19 @@ function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}
       const rawGroup = typeof req.query.groupId === "string" ? req.query.groupId : "all";
       const rawSort = typeof req.query.sort === "string" ? req.query.sort : "newest";
       const sort = rawSort === "oldest" || rawSort === "modified" || rawSort === "alpha" ? rawSort : "newest";
+      const includeGroups = req.query.include === "groups";
+      if (includeGroups) {
+        const [notes2, groups] = await Promise.all([
+          notesRepo.listNotesForUser(req.auth.user.id, {
+            search,
+            groupId: rawGroup,
+            sort
+          }),
+          notesRepo.listGroups(req.auth.user.id)
+        ]);
+        res.json({ notes: notes2, groups });
+        return;
+      }
       const notes = await notesRepo.listNotesForUser(req.auth.user.id, {
         search,
         groupId: rawGroup,
@@ -23222,6 +24214,19 @@ function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}
         return;
       }
       let savedNote = outcome.note;
+      const resolveNoteLocalImageBytes = async (src) => {
+        const match = src.match(NOTE_ASSET_URL_REGEX);
+        if (!match) return null;
+        const [, assetNoteId, rawAssetName] = match;
+        if (assetNoteId !== savedNote.id) return null;
+        const safeName = validateAssetFileName(rawAssetName);
+        if (!safeName) return null;
+        return notesRepo.readNoteAssetBytes({
+          noteId: savedNote.id,
+          userId,
+          fileName: safeName
+        });
+      };
       try {
         const docxBuffer = await generateDocxBufferFromNote({
           title: savedNote.title,
@@ -23230,7 +24235,8 @@ function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}
           groupName: savedNote.groupName,
           formattingProfileName: savedNote.formattingProfileName,
           sourceRefs: savedNote.sourceRefs,
-          translatedToEnglish: savedNote.translatedToEnglish
+          translatedToEnglish: savedNote.translatedToEnglish,
+          resolveImageBytes: resolveNoteLocalImageBytes
         });
         savedNote = await notesRepo.saveDocxExport({
           noteId: savedNote.id,
@@ -23360,9 +24366,51 @@ function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}
         sources: data.sources.map((s) => ({
           fileName: s.fileName,
           text: s.text,
-          segments: s.segments
+          segments: s.segments,
+          embeddedImages: s.embeddedImages
         }))
       });
+      const noteId = crypto10.randomUUID();
+      const allowedSourceUploadIds = new Set(data.sources.map((s) => s.uploadId));
+      const promotedUrlMap = /* @__PURE__ */ new Map();
+      const usedAssetNames = /* @__PURE__ */ new Set();
+      const assetsToPersist = [];
+      let disambigCounter = 1;
+      for (const section of studyNote.sections) {
+        for (const block of section.blocks) {
+          if (block.type !== "image") continue;
+          const uploadMatch = block.src.match(UPLOAD_ASSET_URL_REGEX);
+          if (!uploadMatch) continue;
+          const [, srcUploadId, rawAssetName] = uploadMatch;
+          if (!allowedSourceUploadIds.has(srcUploadId)) continue;
+          const safeAssetName = validateAssetFileName(rawAssetName);
+          if (!safeAssetName) continue;
+          if (!promotedUrlMap.has(block.src)) {
+            const bytes = await workspaceRepo.readUploadAssetBytes({
+              userId,
+              uploadId: srcUploadId,
+              fileName: safeAssetName
+            });
+            if (!bytes) continue;
+            let targetFileName = safeAssetName;
+            if (usedAssetNames.has(targetFileName)) {
+              targetFileName = `img_s${disambigCounter}_${safeAssetName.replace(/^img_/, "")}`;
+              disambigCounter += 1;
+            }
+            usedAssetNames.add(targetFileName);
+            assetsToPersist.push({
+              fileName: targetFileName,
+              mimeType: mimeTypeFromAssetName(targetFileName),
+              bytes
+            });
+            promotedUrlMap.set(block.src, `/api/notes/${noteId}/assets/${targetFileName}`);
+          }
+          const promoted = promotedUrlMap.get(block.src);
+          if (promoted) {
+            block.src = promoted;
+          }
+        }
+      }
       const editorJson = studyNoteToTiptapDoc(studyNote);
       const extractedRefs = collectAllSourceRefs(studyNote);
       const sourceRefs = extractedRefs.length > 0 ? extractedRefs : data.sources.map((s) => ({ fileName: s.fileName }));
@@ -23371,6 +24419,7 @@ function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}
         resolvedGroupId = group.id;
       }
       let savedNote = await notesRepo.createNote({
+        id: noteId,
         userId,
         groupId: resolvedGroupId,
         title: studyNote.title || data.title,
@@ -23382,12 +24431,33 @@ function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}
         formattingProfileName: profile.name,
         translatedToEnglish: data.translateToEnglish
       });
+      if (assetsToPersist.length > 0) {
+        await notesRepo.saveNoteAssets({
+          noteId: savedNote.id,
+          userId,
+          assets: assetsToPersist
+        });
+      }
       await notesRepo.markQuotaSucceeded({
         reservationId,
         userId,
         noteId: savedNote.id
       });
       reservationId = null;
+      const assetBytesByName = new Map(assetsToPersist.map((a) => [a.fileName, a.bytes]));
+      const resolveNoteLocalImageBytes = async (src) => {
+        const match = src.match(NOTE_ASSET_URL_REGEX);
+        if (!match) return null;
+        const [, assetNoteId, rawAssetName] = match;
+        if (assetNoteId !== savedNote.id) return null;
+        const safeName = validateAssetFileName(rawAssetName);
+        if (!safeName) return null;
+        return assetBytesByName.get(safeName) ?? await notesRepo.readNoteAssetBytes({
+          noteId: savedNote.id,
+          userId,
+          fileName: safeName
+        });
+      };
       try {
         const docxBuffer = await generateDocxBufferFromNote({
           title: savedNote.title,
@@ -23396,7 +24466,8 @@ function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}
           groupName: savedNote.groupName,
           formattingProfileName: savedNote.formattingProfileName,
           sourceRefs: savedNote.sourceRefs,
-          translatedToEnglish: savedNote.translatedToEnglish
+          translatedToEnglish: savedNote.translatedToEnglish,
+          resolveImageBytes: resolveNoteLocalImageBytes
         });
         savedNote = await notesRepo.saveDocxExport({
           noteId: savedNote.id,
@@ -23446,6 +24517,19 @@ function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}
         res.status(404).json({ error: "Note not found." });
         return;
       }
+      const resolveNoteLocalImageBytes = async (src) => {
+        const match = src.match(NOTE_ASSET_URL_REGEX);
+        if (!match) return null;
+        const [, assetNoteId, rawAssetName] = match;
+        if (assetNoteId !== note.id) return null;
+        const safeName = validateAssetFileName(rawAssetName);
+        if (!safeName) return null;
+        return notesRepo.readNoteAssetBytes({
+          noteId: note.id,
+          userId,
+          fileName: safeName
+        });
+      };
       try {
         const docxBuffer = await generateDocxBufferFromNote({
           title: note.title,
@@ -23454,7 +24538,8 @@ function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}
           groupName: note.groupName,
           formattingProfileName: note.formattingProfileName,
           sourceRefs: note.sourceRefs,
-          translatedToEnglish: note.translatedToEnglish
+          translatedToEnglish: note.translatedToEnglish,
+          resolveImageBytes: resolveNoteLocalImageBytes
         });
         const updated = await notesRepo.saveDocxExport({
           noteId: note.id,
@@ -23475,6 +24560,41 @@ function createNotesRouter(authRepo, workspaceRepo, notesRepo, config, deps = {}
           note: failedNote ?? note
         });
       }
+    } catch (error) {
+      next(error);
+    }
+  });
+  router.get("/notes/:noteId/assets/:assetName", requireAuth, async (req, res, next) => {
+    try {
+      const noteId = req.params.noteId;
+      if (!UUID_REGEX.test(noteId)) {
+        res.status(404).json({ error: "Note asset not found." });
+        return;
+      }
+      const safeAssetName = validateAssetFileName(req.params.assetName);
+      if (!safeAssetName) {
+        res.status(400).json({ error: "Invalid asset filename." });
+        return;
+      }
+      const userId = req.auth.user.id;
+      const note = await notesRepo.getNoteByIdForUser(noteId, userId);
+      if (!note) {
+        res.status(404).json({ error: "Note not found." });
+        return;
+      }
+      const bytes = await notesRepo.readNoteAssetBytes({
+        noteId,
+        userId,
+        fileName: safeAssetName
+      });
+      if (!bytes) {
+        res.status(404).json({ error: "Note asset not found." });
+        return;
+      }
+      res.setHeader("Content-Type", mimeTypeFromAssetName(safeAssetName));
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Cache-Control", "private, max-age=86400");
+      res.send(bytes);
     } catch (error) {
       next(error);
     }
@@ -25547,7 +26667,7 @@ var CanvasHttpClient = class {
 };
 
 // src/server/lms/providers/canvas/canvasMappers.ts
-import crypto10 from "node:crypto";
+import crypto11 from "node:crypto";
 
 // src/server/lms/security/htmlSanitizer.ts
 var import_sanitize_html = __toESM(require_sanitize_html(), 1);
@@ -26014,7 +27134,7 @@ function mapCanvasAnnouncement(raw, institutionOrigin, fallbackCourseCanvasId) {
   };
 }
 function deterministicLinkCanvasId(courseCanvasId, originKind, destinationUrl) {
-  const hash = crypto10.createHash("sha256").update(`${courseCanvasId}:${originKind}:${destinationUrl}`).digest("hex").slice(0, 16);
+  const hash = crypto11.createHash("sha256").update(`${courseCanvasId}:${originKind}:${destinationUrl}`).digest("hex").slice(0, 16);
   return `${originKind}:${hash}`;
 }
 function extractCourseExternalLinks(params) {
@@ -26668,7 +27788,7 @@ function mergeOutcome(current, next) {
     message: current.message ?? next.message
   };
 }
-async function runWithConcurrency(items, limit, worker) {
+async function runWithConcurrency2(items, limit, worker) {
   if (items.length === 0) return;
   let index = 0;
   const workerCount = Math.min(limit, items.length);
@@ -26813,7 +27933,7 @@ async function syncSchoolConnection(params) {
             list.push(item);
             announcementsByCourseCanvasId.set(item.courseCanvasId, list);
           }
-          await runWithConcurrency(syncedCourses, ANNOUNCEMENT_UPSERT_CONCURRENCY, async (course) => {
+          await runWithConcurrency2(syncedCourses, ANNOUNCEMENT_UPSERT_CONCURRENCY, async (course) => {
             const courseAnnouncements = announcementsByCourseCanvasId.get(course.canvasId) ?? [];
             await schoolRepo.upsertAnnouncements({
               connectionId: connection.id,
@@ -26857,7 +27977,7 @@ async function syncSchoolConnection(params) {
         };
         return score(a) - score(b);
       });
-      await runWithConcurrency(coursesToSync, COURSE_SYNC_CONCURRENCY, async (course) => {
+      await runWithConcurrency2(coursesToSync, COURSE_SYNC_CONCURRENCY, async (course) => {
         if (authRevoked) return;
         if (Date.now() > syncDeadlineMs) {
           const budgetMsg = "Sync time limit reached; click Refresh Canvas data to finish loading remaining courses.";
@@ -28077,6 +29197,7 @@ function createSchoolRouter(authRepo, schoolRepo, config, deps = {}) {
 
 // src/server/routes/uploads.ts
 import express, { Router as Router7 } from "express";
+var UUID_REGEX2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var uploadLimiter = registerUserRateLimiter(new SlidingWindowRateLimiter(60, 6e4));
 function createUploadsRouter(authRepo, workspaceRepo) {
   const router = Router7();
@@ -28209,13 +29330,40 @@ function createUploadsRouter(authRepo, workspaceRepo) {
           fileName: upload.originalName,
           mimeType: upload.mimeType
         });
+        const { extractedImages, ...parsedSummary } = parsed;
+        if (extractedImages.length > 0) {
+          await workspaceRepo.saveUploadAssets({
+            userId,
+            uploadId: upload.id,
+            assets: extractedImages.map((img) => ({
+              fileName: img.fileName,
+              mimeType: img.mimeType,
+              bytes: img.bytes
+            }))
+          });
+        }
+        const embeddedImages = extractedImages.map((img) => ({
+          id: img.id,
+          fileName: img.fileName,
+          mimeType: img.mimeType,
+          width: img.width,
+          height: img.height,
+          ...img.contextHint ? { contextHint: img.contextHint } : {},
+          url: `/api/uploads/${upload.id}/assets/${img.fileName}`
+        }));
         const updated = await workspaceRepo.updateUploadStatus({
           uploadId: upload.id,
           userId,
           processingStatus: "parsed",
           extractedText: parsed.text
         });
-        res.json({ upload: updated, parsed });
+        res.json({
+          upload: updated,
+          parsed: {
+            ...parsedSummary,
+            embeddedImages
+          }
+        });
       } catch (parseErr) {
         await workspaceRepo.updateUploadStatus({
           uploadId: upload.id,
@@ -28226,6 +29374,41 @@ function createUploadsRouter(authRepo, workspaceRepo) {
           error: parseErr instanceof Error ? parseErr.message : `Failed to parse ${upload.originalName}.`
         });
       }
+    } catch (error) {
+      next(error);
+    }
+  });
+  router.get("/uploads/:uploadId/assets/:assetName", requireAuth, async (req, res, next) => {
+    try {
+      const uploadId = req.params.uploadId;
+      if (!UUID_REGEX2.test(uploadId)) {
+        res.status(404).json({ error: "Upload asset not found." });
+        return;
+      }
+      const safeAssetName = validateAssetFileName(req.params.assetName);
+      if (!safeAssetName) {
+        res.status(400).json({ error: "Invalid asset filename." });
+        return;
+      }
+      const userId = req.auth.user.id;
+      const upload = await workspaceRepo.findUploadByIdForUser(uploadId, userId);
+      if (!upload) {
+        res.status(404).json({ error: "Upload not found." });
+        return;
+      }
+      const assetBytes = await workspaceRepo.readUploadAssetBytes({
+        userId,
+        uploadId,
+        fileName: safeAssetName
+      });
+      if (!assetBytes) {
+        res.status(404).json({ error: "Upload asset not found." });
+        return;
+      }
+      res.setHeader("Content-Type", mimeTypeFromAssetName(safeAssetName));
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Cache-Control", "private, max-age=3600");
+      res.send(assetBytes);
     } catch (error) {
       next(error);
     }

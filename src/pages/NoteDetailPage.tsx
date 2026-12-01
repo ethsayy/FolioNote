@@ -16,6 +16,11 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ApiError, apiRequest } from '../lib/api';
+import {
+  getWorkspaceCache,
+  invalidateWorkspaceCache,
+  setWorkspaceCache,
+} from '../lib/workspaceCache';
 import type {
   NoteRecord,
   QuizSummaryRecord,
@@ -128,7 +133,29 @@ export function NoteDetailPage() {
     setIsPlaying(false);
     setVisibleChars(0);
     visibleCharsFloatRef.current = 0;
-    setLoading(true);
+    const cachedNote = getWorkspaceCache<NoteRecord>(`note:${noteId}`);
+    const cachedGroups = getWorkspaceCache<StudyGroupRecord[]>('notes-library:groups');
+    const cachedQuizzes = getWorkspaceCache<QuizSummaryRecord[]>(`note:${noteId}:quizzes`);
+
+    if (cachedNote) {
+      setNote(cachedNote);
+      setTitle(cachedNote.title);
+      setGroupId(cachedNote.groupId);
+      setEditorJson(cachedNote.editorJson);
+      draftRef.current = {
+        title: cachedNote.title,
+        groupId: cachedNote.groupId,
+        editorJson: cachedNote.editorJson,
+      };
+      revisionRef.current = cachedNote.revision;
+      setEditorSyncVersion((v) => v + 1);
+      if (cachedGroups) setGroups(cachedGroups);
+      if (cachedQuizzes) setNoteQuizzes(cachedQuizzes);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
     setLoadError(null);
     setConflictNote(null);
     setSaveError(null);
@@ -144,22 +171,32 @@ export function NoteDetailPage() {
       .then(([noteRes, groupsRes, quizzesRes]) => {
         if (!active) return;
         const loaded = noteRes.note;
-        setNote(loaded);
+        setWorkspaceCache(`note:${noteId}`, loaded);
+        setWorkspaceCache('notes-library:groups', groupsRes.groups);
+        setWorkspaceCache(`note:${noteId}:quizzes`, quizzesRes.quizzes);
+
         setGroups(groupsRes.groups);
         setNoteQuizzes(quizzesRes.quizzes);
-        setTitle(loaded.title);
-        setGroupId(loaded.groupId);
-        setEditorJson(loaded.editorJson);
-        draftRef.current = {
-          title: loaded.title,
-          groupId: loaded.groupId,
-          editorJson: loaded.editorJson,
-        };
-        revisionRef.current = loaded.revision;
-        setEditorSyncVersion((v) => v + 1);
+
+        const isDirty = autosaveTimerRef.current !== null || isSavingRef.current;
+        if (!isDirty && (!cachedNote || loaded.revision !== cachedNote.revision)) {
+          setNote(loaded);
+          setTitle(loaded.title);
+          setGroupId(loaded.groupId);
+          setEditorJson(loaded.editorJson);
+          draftRef.current = {
+            title: loaded.title,
+            groupId: loaded.groupId,
+            editorJson: loaded.editorJson,
+          };
+          revisionRef.current = loaded.revision;
+          setEditorSyncVersion((v) => v + 1);
+        } else if (!cachedNote) {
+          setNote(loaded);
+        }
       })
       .catch((err) => {
-        if (active) {
+        if (active && !cachedNote) {
           setLoadError(err instanceof Error ? err.message : 'Unable to load note.');
         }
       })
@@ -220,6 +257,9 @@ export function NoteDetailPage() {
 
         revisionRef.current = res.note.revision;
         setNote(res.note);
+        setWorkspaceCache(`note:${noteId}`, res.note);
+        invalidateWorkspaceCache('notes-library:');
+        invalidateWorkspaceCache('home:dashboard');
 
         const current = draftRef.current;
         const modifiedDuringSave =
@@ -673,6 +713,8 @@ export function NoteDetailPage() {
       );
       setNote(res.note);
       revisionRef.current = res.note.revision;
+      setWorkspaceCache(`note:${res.note.id}`, res.note);
+      invalidateWorkspaceCache('notes-library:');
       setExportNotice('DOCX export is ready to download.');
     } catch (err) {
       setExportNotice(
@@ -691,6 +733,9 @@ export function NoteDetailPage() {
       await apiRequest<{ deleted: boolean }>(`/api/notes/${encodeURIComponent(note.id)}`, {
         method: 'DELETE',
       });
+      invalidateWorkspaceCache(`note:${note.id}`);
+      invalidateWorkspaceCache('notes-library:');
+      invalidateWorkspaceCache('home:dashboard');
       navigate('/notes', { replace: true });
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : 'Failed to delete note.');

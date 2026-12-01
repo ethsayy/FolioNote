@@ -782,7 +782,7 @@ export class SupabaseQuizzesRepository implements QuizzesRepository {
   ): Promise<QuizSummaryRecord[]> {
     let query = this.client
       .from('quizzes')
-      .select('*')
+      .select('id, user_id, title, question_count, question_types, source_note_ids, created_at')
       .eq('user_id', userId)
       .order('created_at', { ascending: false });
 
@@ -790,21 +790,35 @@ export class SupabaseQuizzesRepository implements QuizzesRepository {
       query = query.contains('source_note_ids', [filters.noteId]);
     }
 
-    const [{ data: quizRows, error: quizErr }, { data: attemptRows, error: attemptErr }] =
-      await Promise.all([
-        query,
-        this.client
-          .from('quiz_attempts')
-          .select('id, quiz_id, score, submitted_at')
-          .eq('user_id', userId)
-          .order('submitted_at', { ascending: false }),
-      ]);
+    const [
+      { data: quizRows, error: quizErr },
+      { data: attemptRows, error: attemptErr },
+      { data: noteTitleRows },
+    ] = await Promise.all([
+      query,
+      this.client
+        .from('quiz_attempts')
+        .select('id, quiz_id, score, submitted_at')
+        .eq('user_id', userId)
+        .order('submitted_at', { ascending: false }),
+      this.client
+        .from('notes')
+        .select('id, title')
+        .eq('user_id', userId),
+    ]);
 
     if (quizErr) {
       throw classifySupabaseError('Failed to list quizzes', quizErr);
     }
     if (attemptErr) {
       throw classifySupabaseError('Failed to load quiz attempts', attemptErr);
+    }
+
+    const noteTitleMap = new Map<string, string>();
+    for (const row of (noteTitleRows ?? []) as Array<Record<string, unknown>>) {
+      if (row.id && row.title) {
+        noteTitleMap.set(String(row.id), String(row.title));
+      }
     }
 
     const attemptsByQuiz = new Map<
@@ -822,23 +836,33 @@ export class SupabaseQuizzesRepository implements QuizzesRepository {
     }
 
     return (quizRows ?? []).map((raw) => {
-      const quiz = this.mapSupabaseQuiz(raw as Record<string, unknown>);
-      const attempts = attemptsByQuiz.get(quiz.id) ?? [];
+      const row = raw as Record<string, unknown>;
+      const quizId = String(row.id);
+      const sourceNoteIds = Array.isArray(row.source_note_ids)
+        ? (row.source_note_ids as unknown[]).map((id) => String(id))
+        : [];
+      const sourceNoteTitles = sourceNoteIds.map(
+        (id) => noteTitleMap.get(id) ?? 'Study Note'
+      );
+      const attempts = attemptsByQuiz.get(quizId) ?? [];
       const bestScore =
         attempts.length > 0 ? Math.max(...attempts.map((a) => a.score)) : null;
+
       return {
-        id: quiz.id,
-        userId: quiz.userId,
-        title: quiz.title,
-        questionCount: quiz.questionCount,
-        questionTypes: quiz.questionTypes,
-        sourceNoteIds: quiz.sourceNoteIds,
-        sourceNoteTitles: quiz.sourceNoteTitles,
+        id: quizId,
+        userId: String(row.user_id),
+        title: String(row.title),
+        questionCount: Number(row.question_count ?? 0),
+        questionTypes: Array.isArray(row.question_types)
+          ? (row.question_types as QuizQuestionType[])
+          : [],
+        sourceNoteIds,
+        sourceNoteTitles,
         attemptCount: attempts.length,
         latestScore: attempts[0]?.score ?? null,
         bestScore,
         lastAttemptAt: attempts[0]?.submittedAt ?? null,
-        createdAt: quiz.createdAt,
+        createdAt: String(row.created_at),
       };
     });
   }

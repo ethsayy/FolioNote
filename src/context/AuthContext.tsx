@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from 'react';
 import { apiRequest } from '../lib/api';
+import { setWorkspaceCacheUser } from '../lib/workspaceCache';
 import { useTheme } from './ThemeContext';
 import type {
   AdminSessionStatus,
@@ -72,14 +73,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         profile: UserProfile | null;
       }>('/api/auth/session');
       if (data.authenticated && data.user && data.profile) {
+        setWorkspaceCacheUser(data.user.id);
         setUser(data.user);
         setProfile(data.profile);
         applyAccountTheme(data.profile.theme);
       } else {
+        setWorkspaceCacheUser(null);
         setUser(null);
         setProfile(null);
       }
     } catch {
+      setWorkspaceCacheUser(null);
       setUser(null);
       setProfile(null);
     } finally {
@@ -104,6 +108,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const onUnauthorized = () => {
+      setWorkspaceCacheUser(null);
       void refreshSession();
     };
     const onAdminUnauthorized = () => {
@@ -152,10 +157,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const persisted = await verifyCookiePersisted();
       if (persisted) {
+        setWorkspaceCacheUser(data.user.id);
         setUser(data.user);
         setProfile(data.profile);
         applyAccountTheme(data.profile.theme);
       } else {
+        setWorkspaceCacheUser(null);
         setUser(null);
         setProfile(null);
       }
@@ -181,6 +188,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       if ('isAdmin' in data && data.isAdmin) {
         const verifiedAdmin = await verifyAdminCookiePersisted();
+        setWorkspaceCacheUser(null);
         setUser(null);
         setProfile(null);
         if (!verifiedAdmin) {
@@ -193,6 +201,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const persisted = await verifyCookiePersisted();
       if (!persisted) {
+        setWorkspaceCacheUser(null);
         setUser(null);
         setProfile(null);
         throw new Error(
@@ -201,6 +210,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       const userData = data as { user: PublicUser; profile: UserProfile };
+      setWorkspaceCacheUser(userData.user.id);
       setUser(userData.user);
       setProfile(userData.profile);
       applyAccountTheme(userData.profile.theme);
@@ -224,6 +234,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           'Your browser blocked the admin session cookie inside this embedded frame. Allow partitioned/third-party cookies for this site or open the app URL in its own browser tab.'
         );
       }
+      setWorkspaceCacheUser(null);
       setUser(null);
       setProfile(null);
     },
@@ -245,6 +256,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           'Your browser blocked the admin session cookie inside this embedded frame. Allow partitioned/third-party cookies for this site or open the app URL in its own browser tab.'
         );
       }
+      setWorkspaceCacheUser(null);
       setUser(null);
       setProfile(null);
     },
@@ -265,6 +277,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         method: 'POST',
       });
     } finally {
+      setWorkspaceCacheUser(null);
       setUser(null);
       setProfile(null);
       setRecoveryNotice(null);
@@ -286,6 +299,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       );
 
+      setWorkspaceCacheUser(null);
       setUser(null);
       setProfile(null);
       setRecoveryNotice({
@@ -327,6 +341,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         body: JSON.stringify(input),
       });
 
+      setWorkspaceCacheUser(null);
       setUser(null);
       setProfile(null);
       setRecoveryNotice(null);

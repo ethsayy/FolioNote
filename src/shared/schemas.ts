@@ -270,7 +270,7 @@ export type StudyNoteBlock = z.infer<typeof studyNoteBlockSchema>;
 export const studyNoteSectionSchema = z.object({
   heading: z.string().trim().min(1).max(240),
   level: z.union([z.literal(1), z.literal(2), z.literal(3)]),
-  blocks: z.array(studyNoteBlockSchema).min(1).max(150),
+  blocks: z.array(studyNoteBlockSchema).min(1).max(250),
   sourceRefs: z.array(studyNoteSourceRefSchema).max(30).optional(),
 });
 
@@ -294,11 +294,33 @@ export const sourceSegmentInputSchema = z.object({
   slideNumber: z.number().int().positive().optional(),
 });
 
+export const embeddedDocumentImageMetaSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  fileName: z
+    .string()
+    .trim()
+    .regex(/^img_[a-zA-Z0-9_-]{1,56}\.(png|jpg|jpeg|gif|webp)$/i, 'Invalid embedded asset filename.'),
+  mimeType: z.enum(['image/png', 'image/jpeg', 'image/gif', 'image/webp']),
+  width: z.number().int().positive().max(12_000),
+  height: z.number().int().positive().max(12_000),
+  contextHint: z.string().trim().max(240).optional(),
+  url: z
+    .string()
+    .trim()
+    .regex(
+      /^\/api\/uploads\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/assets\/img_[a-zA-Z0-9_-]{1,56}\.(png|jpg|jpeg|gif|webp)$/i,
+      'Invalid embedded asset URL.'
+    ),
+});
+
+export type EmbeddedDocumentImageMeta = z.infer<typeof embeddedDocumentImageMetaSchema>;
+
 export const generateNoteSourceInputSchema = z.object({
   uploadId: z.string().uuid(),
   fileName: z.string().trim().min(1).max(255),
   text: z.string().trim().min(1, 'Source material text cannot be empty.').max(400_000),
   segments: z.array(sourceSegmentInputSchema).max(200).optional(),
+  embeddedImages: z.array(embeddedDocumentImageMetaSchema).max(120).optional(),
 });
 
 export const generateNotesRequestSchema = z.object({

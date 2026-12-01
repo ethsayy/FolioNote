@@ -16,11 +16,13 @@ import { createApp } from '../app';
 import { GeminiUpstreamError } from '../ai/geminiClient';
 import {
   cleanWikimediaThumbnailUrl,
+  MAX_TOPIC_IMAGES_PER_NOTE,
   selectBestWikipediaCandidate,
 } from '../ai/imageResolver';
 import {
   buildNotePromptForChunk,
   buildSystemInstruction,
+  normalizeChunkAndExtractHints,
   normalizeRawStudyNoteResponse,
 } from '../ai/noteGenerator';
 import { buildSourceChunks, DEFAULT_MAX_CHUNK_CHARS } from '../ai/sourceChunker';
@@ -37,6 +39,7 @@ import {
   DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE,
 } from '../formatting/builtinReferences';
 import { parseDocumentBuffer } from '../parsers/documentParser';
+import { encodeRawPixelsToPng } from '../parsers/embeddedImages';
 
 const SAMPLE_STUDY_NOTE: StudyNote = {
   version: 1,
@@ -1482,5 +1485,412 @@ test('POST /api/notes/generate validates and forwards customInstructions', async
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Uncapped per-term image hints, embedded image prompts, and block hint extraction support >3 terms', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-perterm-hints-'));
+  try {
+    assert.equal(MAX_TOPIC_IMAGES_PER_NOTE, 0);
+    const wsRepo = new LocalDevWorkspaceRepository(path.join(tmpDir, 'ws'));
+    const builtin = await wsRepo.getBuiltinFormattingProfile();
+
+    const sysPrompt = buildSystemInstruction({
+      formattingProfile: builtin.profileJson,
+      translateToEnglish: false,
+      includeImages: true,
+      hasEmbeddedImages: true,
+    });
+    assert.match(sysPrompt, /EMBEDDED DOCUMENT IMAGES RULE/i);
+    assert.match(sysPrompt, /without any cap/i);
+    assert.match(sysPrompt, /no fixed cap/i);
+
+    const chunkPrompt = buildNotePromptForChunk({
+      title: 'Robotics Components',
+      formattingProfile: builtin.profileJson,
+      embeddedImages: [
+        { promptId: 'img_1.png', fileName: 'img_1.png', sourceFileName: 'robotics.docx', contextHint: 'Servo motor figure' },
+        { promptId: 'img_2.png', fileName: 'img_2.png', sourceFileName: 'robotics.docx', contextHint: 'LiDAR sensor' },
+      ],
+      chunk: {
+        chunkIndex: 1,
+        totalChunks: 1,
+        content: '1. Servo motor [Embedded Image: img_1.png (Servo motor figure)]',
+      },
+    });
+    assert.match(chunkPrompt, /<embedded_document_images>/);
+    assert.match(chunkPrompt, /img_1\.png/);
+    assert.match(chunkPrompt, /img_2\.png/);
+
+    const { note, hints } = normalizeChunkAndExtractHints(
+      {
+        title: 'Robotics Sensors & Actuators',
+        subject: 'Robotics',
+        sections: [
+          {
+            heading: 'Hardware Terms',
+            level: 1,
+            blocks: [
+              {
+                type: 'definition',
+                term: 'Servo Motor',
+                explanation: 'Closed-loop **rotary actuator** with **position feedback**.',
+                documentImageId: 'img_1.png',
+                imageCaption: 'SG90 servo motor assembly',
+              },
+              {
+                type: 'definition',
+                term: 'LiDAR Sensor',
+                explanation: '**Time-of-flight laser scanner** for 2D/3D mapping.',
+                documentImageId: 'img_2.png',
+                imageCaption: 'Spinning LiDAR puck',
+              },
+              {
+                type: 'definition',
+                term: 'Ultrasonic Rangefinder',
+                explanation: 'Measures distance via **40 kHz acoustic pulses**.',
+                imageQuery: 'Ultrasonic transducer',
+                imageCaption: 'HC-SR04 ultrasonic module',
+              },
+              {
+                type: 'definition',
+                term: 'Stepper Motor',
+                explanation: 'Brushless DC motor dividing rotation into **discrete steps**.',
+                imageQuery: 'Stepper motor',
+              },
+              {
+                type: 'definition',
+                term: 'IMU',
+                explanation: 'Combines **accelerometer** and **gyroscope** orientation measurements.',
+                imageQuery: 'Inertial measurement unit',
+              },
+            ],
+          },
+        ],
+      },
+      'Fallback',
+      new Set(['robotics.docx'])
+    );
+
+    assert.equal(note.sections[0].blocks.length, 5);
+    assert.equal(hints.length, 1);
+    assert.equal(hints[0].blockHints.length, 5);
+    assert.equal(hints[0].blockHints[0].documentImageId, 'img_1.png');
+    assert.equal(hints[0].blockHints[1].documentImageId, 'img_2.png');
+    assert.equal(hints[0].blockHints[4].imageQuery, 'Inertial measurement unit');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+async function buildDocxWithFourPngsBuffer(): Promise<Buffer> {
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  zip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  zip.file(
+    'word/_rels/document.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+  <Relationship Id="rImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image2.png"/>
+  <Relationship Id="rImg3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image3.png"/>
+  <Relationship Id="rImg4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image4.png"/>
+</Relationships>`
+  );
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Term 1 Servo Motor: closed-loop actuator.</w:t><w:drawing><a:blip r:embed="rImg1"/></w:drawing></w:r></w:p>
+    <w:p><w:r><w:t>Term 2 Stepper Motor: discrete step rotation.</w:t><w:drawing><a:blip r:embed="rImg2"/></w:drawing></w:r></w:p>
+    <w:p><w:r><w:t>Term 3 LiDAR Sensor: laser distance scanning.</w:t><w:drawing><a:blip r:embed="rImg3"/></w:drawing></w:r></w:p>
+    <w:p><w:r><w:t>Term 4 Rotary Encoder: tracks shaft angle.</w:t><w:drawing><a:blip r:embed="rImg4"/></w:drawing></w:r></w:p>
+  </w:body>
+</w:document>`
+  );
+
+  for (let i = 1; i <= 4; i += 1) {
+    const width = 24;
+    const height = 24;
+    const rgba = new Uint8Array(width * height * 4);
+    for (let p = 0; p < width * height; p += 1) {
+      rgba[p * 4] = (i * 40) % 255;
+      rgba[p * 4 + 1] = (20 + i * 35) % 255;
+      rgba[p * 4 + 2] = 200;
+      rgba[p * 4 + 3] = 255;
+    }
+    const pngBuf = encodeRawPixelsToPng({ width, height, channels: 4, data: rgba });
+    assert.ok(pngBuf);
+    zip.file(`word/media/image${i}.png`, pngBuf);
+  }
+
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+test('Embedded DOCX images (4+), upload->note asset promotion, user isolation, DOCX export, ?include=groups, and delete cleanup', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-e2e-assets-'));
+  const authRepo = new LocalDevAuthRepository(path.join(tmpDir, 'auth.json'));
+  const workspaceRepo = new LocalDevWorkspaceRepository(path.join(tmpDir, 'ws'));
+  const notesRepo = new LocalDevNotesRepository(path.join(tmpDir, 'notes'));
+  const config = loadServerConfig({
+    NODE_ENV: 'test',
+    APP_URL: 'http://127.0.0.1:3000',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+  });
+
+  let seenEmbeddedCount = 0;
+  const app = createApp({
+    repo: authRepo,
+    workspaceRepo,
+    notesRepo,
+    config,
+    notesDeps: {
+      generateStudyNote: async (input) => {
+        const imgs = input.sources[0]?.embeddedImages ?? [];
+        seenEmbeddedCount = imgs.length;
+        return {
+          version: 1,
+          title: input.title,
+          subject: 'Robotics',
+          sections: [
+            {
+              heading: 'Actuators and Sensors',
+              level: 1,
+              blocks: [
+                { type: 'definition', term: 'Servo Motor', explanation: 'Closed-loop **actuator**.' },
+                { type: 'image', src: imgs[0]!.url, alt: 'Servo Motor', caption: 'Embedded servo figure' },
+                { type: 'definition', term: 'Stepper Motor', explanation: 'Discrete **step rotation**.' },
+                { type: 'image', src: imgs[1]!.url, alt: 'Stepper Motor', caption: 'Embedded stepper figure' },
+                { type: 'definition', term: 'LiDAR Sensor', explanation: 'Laser **scanning**.' },
+                { type: 'image', src: imgs[2]!.url, alt: 'LiDAR Sensor', caption: 'Embedded LiDAR figure' },
+                { type: 'definition', term: 'Rotary Encoder', explanation: 'Shaft **angle feedback**.' },
+                { type: 'image', src: imgs[3]!.url, alt: 'Rotary Encoder', caption: 'Embedded encoder figure' },
+                { type: 'definition', term: 'Raspberry Pi', explanation: 'Single-board **computer**.' },
+                {
+                  type: 'image',
+                  src: 'https://upload.wikimedia.org/wikipedia/commons/thumb/3/3b/Raspberry_Pi_4_Model_B_-_Side.jpg/640px-Raspberry_Pi_4_Model_B_-_Side.jpg',
+                  alt: 'Raspberry Pi',
+                  caption: 'External allowlisted Wikimedia figure beyond 4 embedded images',
+                },
+              ],
+            },
+          ],
+        };
+      },
+    },
+  });
+
+  const server = app.listen(0);
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Register User A & User B
+    const regA = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'robotics_owner',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(regA.status, 201);
+    const cookieA = (regA.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const regB = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'robotics_other',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(regB.status, 201);
+    const cookieB = (regB.headers.get('set-cookie') ?? '').split(';')[0];
+
+    // Upload & parse 4-image DOCX as User A
+    const docxBytes = await buildDocxWithFourPngsBuffer();
+    const intentRes = await fetch(`${baseUrl}/api/uploads/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookieA },
+      body: JSON.stringify({
+        purpose: 'source_material',
+        fileName: 'robotics-lab.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: docxBytes.length,
+      }),
+    });
+    assert.equal(intentRes.status, 201);
+    const intent = (await intentRes.json()) as {
+      upload: { id: string };
+      uploadTarget: { uploadUrl: string };
+    };
+
+    const putRes = await fetch(`${baseUrl}${intent.uploadTarget.uploadUrl}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'X-Requested-With': 'FolioNote',
+        Cookie: cookieA,
+      },
+      body: new Uint8Array(docxBytes),
+    });
+    assert.equal(putRes.status, 200);
+
+    const parseRes = await fetch(`${baseUrl}/api/uploads/${intent.upload.id}/parse`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookieA },
+    });
+    assert.equal(parseRes.status, 200);
+    const parsedData = (await parseRes.json()) as {
+      parsed: {
+        text: string;
+        embeddedImages?: Array<{ id: string; fileName: string; url: string; mimeType: string }>;
+      };
+    };
+
+    const embeddedImages = parsedData.parsed.embeddedImages ?? [];
+    assert.equal(embeddedImages.length, 4);
+    assert.match(parsedData.parsed.text, /\[Embedded Image: img_1\.png/);
+    assert.match(parsedData.parsed.text, /\[Embedded Image: img_4\.png/);
+
+    // Verify upload asset access & isolation + traversal protection
+    const ownerUploadImg = await fetch(`${baseUrl}${embeddedImages[0]!.url}`, {
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(ownerUploadImg.status, 200);
+    assert.equal(ownerUploadImg.headers.get('content-type'), 'image/png');
+    assert.equal(ownerUploadImg.headers.get('x-content-type-options'), 'nosniff');
+
+    const otherUploadImg = await fetch(`${baseUrl}${embeddedImages[0]!.url}`, {
+      headers: { Cookie: cookieB },
+    });
+    assert.equal(otherUploadImg.status, 404);
+
+    const invalidAssetNameRes = await fetch(`${baseUrl}/api/uploads/${intent.upload.id}/assets/not_an_asset.png`, {
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(invalidAssetNameRes.status, 400);
+
+    // Create a group so we can test ?include=groups too
+    const grpRes = await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookieA },
+      body: JSON.stringify({ name: 'Robotics Unit' }),
+    });
+    assert.equal(grpRes.status, 201);
+    const grpData = (await grpRes.json()) as { group: { id: string; name: string } };
+
+    // Generate study notes with 4 embedded images + 1 Wikimedia image (5 total, uncapped)
+    const genRes = await fetch(`${baseUrl}/api/notes/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookieA },
+      body: JSON.stringify({
+        title: 'Robotics Components Study Guide',
+        formattingProfileId: 'default-study-notes',
+        groupId: grpData.group.id,
+        translateToEnglish: false,
+        includeImages: true,
+        idempotencyKey: 'robotics_assets_promo_1',
+        sources: [
+          {
+            uploadId: intent.upload.id,
+            fileName: 'robotics-lab.docx',
+            text: parsedData.parsed.text,
+            embeddedImages,
+          },
+        ],
+      }),
+    });
+    assert.equal(genRes.status, 201);
+    assert.equal(seenEmbeddedCount, 4);
+    const genData = (await genRes.json()) as {
+      note: { id: string; editorJson: TiptapDoc };
+    };
+    const noteId = genData.note.id;
+
+    // Verify all 5 images survived (4 promoted to /api/notes/:noteId/assets/... + 1 Wikimedia)
+    const imgNodes = genData.note.editorJson.content.filter((n) => n.type === 'image');
+    assert.equal(imgNodes.length, 5);
+    const noteAssetSrcs = imgNodes
+      .slice(0, 4)
+      .map((n) => String(n.attrs?.src ?? ''));
+    for (let i = 1; i <= 4; i += 1) {
+      assert.equal(noteAssetSrcs[i - 1], `/api/notes/${noteId}/assets/img_${i}.png`);
+    }
+    assert.match(String(imgNodes[4]?.attrs?.src ?? ''), /^https:\/\/upload\.wikimedia\.org\//);
+
+    // Owner vs User B isolation on promoted note assets
+    const ownerNoteImg = await fetch(`${baseUrl}${noteAssetSrcs[0]}`, {
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(ownerNoteImg.status, 200);
+    assert.equal(ownerNoteImg.headers.get('content-type'), 'image/png');
+    assert.equal(ownerNoteImg.headers.get('x-content-type-options'), 'nosniff');
+
+    const otherNoteImg = await fetch(`${baseUrl}${noteAssetSrcs[0]}`, {
+      headers: { Cookie: cookieB },
+    });
+    assert.equal(otherNoteImg.status, 404);
+
+    // DOCX export embeds all 4 promoted local note assets cleanly into word/media/
+    const docxRes = await fetch(`${baseUrl}/api/notes/${noteId}/docx`, {
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(docxRes.status, 200);
+    const exportedBuf = Buffer.from(await docxRes.arrayBuffer());
+    const exportedZip = await JSZip.loadAsync(exportedBuf);
+    const mediaEntries = Object.keys(exportedZip.files).filter((k) => k.startsWith('word/media/'));
+    assert.equal(mediaEntries.length, 4);
+
+    // Single-roundtrip GET /api/notes?include=groups returns slim notes and groups
+    const libRes = await fetch(`${baseUrl}/api/notes?include=groups`, {
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(libRes.status, 200);
+    const libData = (await libRes.json()) as {
+      notes: Array<{ id: string; groupId: string | null }>;
+      groups: Array<{ id: string; name: string }>;
+    };
+    assert.equal(libData.notes.length, 1);
+    assert.equal(libData.notes[0]!.groupId, grpData.group.id);
+    assert.ok(libData.groups.some((g) => g.id === grpData.group.id && g.name === 'Robotics Unit'));
+
+    // Deleting the note removes promoted note assets from storage
+    const delRes = await fetch(`${baseUrl}/api/notes/${noteId}`, {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'FolioNote', Cookie: cookieA },
+    });
+    assert.equal(delRes.status, 200);
+
+    const afterDeleteImg = await fetch(`${baseUrl}${noteAssetSrcs[0]}`, {
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(afterDeleteImg.status, 404);
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 

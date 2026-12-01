@@ -14,6 +14,12 @@ import {
   Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { filterAndSortNotes, type NoteSortOption } from '../lib/noteFilters';
+import {
+  getWorkspaceCache,
+  invalidateWorkspaceCache,
+  setWorkspaceCache,
+} from '../lib/workspaceCache';
 import type { NoteSummaryRecord, StudyGroupRecord } from '../shared/schemas';
 import { getSchoolNoteGroups } from '../features/school/schoolApi';
 import type { SchoolCourseNoteGroupLink } from '../features/school/schoolTypes';
@@ -23,7 +29,7 @@ import { Card } from '../components/ui/Card';
 import { Dialog } from '../components/ui/Dialog';
 import { CardSkeleton } from '../components/ui/Skeleton';
 
-type SortOption = 'newest' | 'oldest' | 'modified' | 'alpha';
+type SortOption = NoteSortOption;
 
 export function NotesPage() {
   const [searchParams] = useSearchParams();
@@ -33,10 +39,16 @@ export function NotesPage() {
   const [sortBy, setSortBy] = useState<SortOption>('newest');
   const [activeGroup, setActiveGroup] = useState<string>(initialGroupParam || 'all');
 
-  const [notes, setNotes] = useState<NoteSummaryRecord[]>([]);
-  const [groups, setGroups] = useState<StudyGroupRecord[]>([]);
-  const [courseLinks, setCourseLinks] = useState<SchoolCourseNoteGroupLink[]>([]);
-  const [loading, setLoading] = useState(true);
+  const cachedNotes = getWorkspaceCache<NoteSummaryRecord[]>('notes-library:notes');
+  const cachedGroups = getWorkspaceCache<StudyGroupRecord[]>('notes-library:groups');
+  const cachedLinks = getWorkspaceCache<SchoolCourseNoteGroupLink[]>('notes-library:school-links');
+
+  const [allNotes, setAllNotes] = useState<NoteSummaryRecord[]>(() => cachedNotes ?? []);
+  const [groups, setGroups] = useState<StudyGroupRecord[]>(() => cachedGroups ?? []);
+  const [courseLinks, setCourseLinks] = useState<SchoolCourseNoteGroupLink[]>(
+    () => cachedLinks ?? []
+  );
+  const [loading, setLoading] = useState(() => !(cachedNotes && cachedGroups));
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
@@ -91,37 +103,48 @@ export function NotesPage() {
     [activeCustomGroup, courseLinksByGroupId]
   );
 
+  const notes = useMemo(
+    () =>
+      filterAndSortNotes(allNotes, {
+        groupId: activeGroup,
+        search: searchQuery,
+        sort: sortBy,
+      }),
+    [allNotes, activeGroup, searchQuery, sortBy]
+  );
+
+  useEffect(() => {
+    const visibleSet = new Set(notes.map((n) => n.id));
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => visibleSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [notes]);
+
   const loadLibrary = useCallback(async () => {
     setLoadError(null);
-    const params = new URLSearchParams();
-    if (searchQuery.trim()) params.set('search', searchQuery.trim());
-    params.set('groupId', activeGroup);
-    params.set('sort', sortBy);
-
     try {
-      const [notesRes, groupsRes, schoolLinksRes] = await Promise.all([
-        apiRequest<{ notes: NoteSummaryRecord[] }>(`/api/notes?${params.toString()}`),
-        apiRequest<{ groups: StudyGroupRecord[] }>('/api/groups'),
+      const [libraryRes, schoolLinksRes] = await Promise.all([
+        apiRequest<{ notes: NoteSummaryRecord[]; groups: StudyGroupRecord[] }>(
+          '/api/notes?include=groups'
+        ),
         getSchoolNoteGroups().catch(() => ({ links: [] as SchoolCourseNoteGroupLink[], groups: [] })),
       ]);
-      setNotes(notesRes.notes);
-      setGroups(groupsRes.groups);
+      setAllNotes(libraryRes.notes);
+      setGroups(libraryRes.groups);
       setCourseLinks(schoolLinksRes.links);
-
-      const visibleSet = new Set(notesRes.notes.map((n) => n.id));
-      setSelectedIds((prev) => prev.filter((id) => visibleSet.has(id)));
+      setWorkspaceCache('notes-library:notes', libraryRes.notes);
+      setWorkspaceCache('notes-library:groups', libraryRes.groups);
+      setWorkspaceCache('notes-library:school-links', schoolLinksRes.links);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to load your notes library.');
     } finally {
       setLoading(false);
     }
-  }, [searchQuery, activeGroup, sortBy]);
+  }, []);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadLibrary();
-    }, 120);
-    return () => window.clearTimeout(timer);
+    void loadLibrary();
   }, [loadLibrary]);
 
   const toggleNoteSelection = (noteId: string) => {
@@ -169,6 +192,8 @@ export function NotesPage() {
           ? `Created group "${res.group.name}".`
           : `Group "${res.group.name}" already exists.`
       );
+      invalidateWorkspaceCache('notes-library:');
+      invalidateWorkspaceCache('home:dashboard');
       await loadLibrary();
     } catch (err) {
       setGroupNotice(err instanceof Error ? err.message : 'Could not create study group.');
@@ -197,6 +222,8 @@ export function NotesPage() {
       );
       setRenameDialogOpen(false);
       setActionNotice(`Renamed group to "${res.group.name}".`);
+      invalidateWorkspaceCache('notes-library:');
+      invalidateWorkspaceCache('home:dashboard');
       await loadLibrary();
     } catch (err) {
       setRenameError(err instanceof Error ? err.message : 'Could not rename group.');
@@ -220,6 +247,8 @@ export function NotesPage() {
       setActionNotice(
         `Deleted group "${deletedName}". Its notes were kept intact as Ungrouped.`
       );
+      invalidateWorkspaceCache('notes-library:');
+      invalidateWorkspaceCache('home:dashboard');
       await loadLibrary();
     } catch (err) {
       setDeleteGroupError(err instanceof Error ? err.message : 'Could not delete group.');
@@ -247,6 +276,8 @@ export function NotesPage() {
       setActionNotice(
         `Moved ${res.updatedCount} note${res.updatedCount === 1 ? '' : 's'} to ${targetName}.`
       );
+      invalidateWorkspaceCache('notes-library:');
+      invalidateWorkspaceCache('home:dashboard');
       await loadLibrary();
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : 'Could not move selected notes.');
@@ -268,6 +299,8 @@ export function NotesPage() {
       setActionNotice(
         `Deleted ${res.deletedCount} note${res.deletedCount === 1 ? '' : 's'} and their DOCX exports.`
       );
+      invalidateWorkspaceCache('notes-library:');
+      invalidateWorkspaceCache('home:dashboard');
       await loadLibrary();
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : 'Could not delete selected notes.');
@@ -289,6 +322,8 @@ export function NotesPage() {
       setNoteToDelete(null);
       setSelectedIds((prev) => prev.filter((id) => id !== noteToDelete.id));
       setActionNotice(`Deleted "${removedTitle}".`);
+      invalidateWorkspaceCache('notes-library:');
+      invalidateWorkspaceCache('home:dashboard');
       await loadLibrary();
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : 'Could not delete note.');

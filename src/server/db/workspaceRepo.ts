@@ -67,6 +67,16 @@ export interface WorkspaceRepository {
   }): Promise<void>;
 
   readUploadBytes(upload: StoredUploadRecord): Promise<Buffer>;
+  saveUploadAssets(input: {
+    userId: string;
+    uploadId: string;
+    assets: Array<{ fileName: string; mimeType: string; bytes: Buffer }>;
+  }): Promise<void>;
+  readUploadAssetBytes(input: {
+    userId: string;
+    uploadId: string;
+    fileName: string;
+  }): Promise<Buffer | null>;
   deleteUpload(uploadId: string, userId: string): Promise<boolean>;
 
   getBuiltinFormattingProfile(): Promise<FormattingProfileRecord>;
@@ -355,6 +365,38 @@ export class LocalDevWorkspaceRepository implements WorkspaceRepository {
     }
   }
 
+  async saveUploadAssets(input: {
+    userId: string;
+    uploadId: string;
+    assets: Array<{ fileName: string; mimeType: string; bytes: Buffer }>;
+  }): Promise<void> {
+    if (input.assets.length === 0) return;
+    const bucketRoot = resolveConfinedPath(this.storageRootDir, 'source-uploads');
+    const assetsDir = resolveConfinedPath(
+      bucketRoot,
+      path.posix.join(input.userId, 'assets', input.uploadId)
+    );
+    fs.mkdirSync(assetsDir, { recursive: true, mode: 0o700 });
+    for (const asset of input.assets) {
+      const safeTarget = resolveConfinedPath(assetsDir, asset.fileName);
+      fs.writeFileSync(safeTarget, asset.bytes, { mode: 0o600 });
+    }
+  }
+
+  async readUploadAssetBytes(input: {
+    userId: string;
+    uploadId: string;
+    fileName: string;
+  }): Promise<Buffer | null> {
+    const bucketRoot = resolveConfinedPath(this.storageRootDir, 'source-uploads');
+    const assetPath = resolveConfinedPath(
+      bucketRoot,
+      path.posix.join(input.userId, 'assets', input.uploadId, input.fileName)
+    );
+    if (!fs.existsSync(assetPath)) return null;
+    return fs.readFileSync(assetPath);
+  }
+
   async deleteUpload(uploadId: string, userId: string): Promise<boolean> {
     const idx = this.data.uploads.findIndex(
       (u) => u.id === uploadId && u.userId === userId && u.processingStatus !== 'deleted'
@@ -362,6 +404,15 @@ export class LocalDevWorkspaceRepository implements WorkspaceRepository {
     if (idx === -1) return false;
     const record = this.data.uploads[idx];
     this.removeLocalStorageObject(record.bucket, record.storagePath);
+    try {
+      const bucketRoot = resolveConfinedPath(this.storageRootDir, 'source-uploads');
+      const assetsDir = resolveConfinedPath(bucketRoot, path.posix.join(userId, 'assets', uploadId));
+      if (fs.existsSync(assetsDir)) {
+        fs.rmSync(assetsDir, { recursive: true, force: true });
+      }
+    } catch {
+      // Ignore asset cleanup errors
+    }
     this.data.uploads.splice(idx, 1);
     this.persist();
     return true;
@@ -788,10 +839,51 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
     return Buffer.from(arrayBuffer);
   }
 
+  async saveUploadAssets(input: {
+    userId: string;
+    uploadId: string;
+    assets: Array<{ fileName: string; mimeType: string; bytes: Buffer }>;
+  }): Promise<void> {
+    for (const asset of input.assets) {
+      const storagePath = `${input.userId}/assets/${input.uploadId}/${asset.fileName}`;
+      const { error } = await this.client.storage
+        .from('source-uploads')
+        .upload(storagePath, asset.bytes, {
+          contentType: asset.mimeType,
+          upsert: true,
+        });
+      if (error) {
+        throw new Error(`Failed to save embedded document asset: ${error.message}`);
+      }
+    }
+  }
+
+  async readUploadAssetBytes(input: {
+    userId: string;
+    uploadId: string;
+    fileName: string;
+  }): Promise<Buffer | null> {
+    const storagePath = `${input.userId}/assets/${input.uploadId}/${input.fileName}`;
+    const { data, error } = await this.client.storage
+      .from('source-uploads')
+      .download(storagePath);
+    if (error || !data) {
+      return null;
+    }
+    const arrayBuffer = await data.arrayBuffer();
+    return Buffer.from(arrayBuffer);
+  }
+
   async deleteUpload(uploadId: string, userId: string): Promise<boolean> {
     const existing = await this.findUploadByIdForUser(uploadId, userId);
     if (!existing) return false;
     await this.client.storage.from(existing.bucket).remove([existing.storagePath]);
+    await purgeSupabaseBucketPrefix(
+      this.client,
+      'source-uploads',
+      `${userId}/assets/${uploadId}`,
+      []
+    ).catch(() => {});
     await this.client
       .from('uploads')
       .update({ processing_status: 'deleted' })

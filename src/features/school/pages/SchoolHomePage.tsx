@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, BookOpenCheck, Clock3, FolderOpen } from 'lucide-react';
+import { getWorkspaceCache, setWorkspaceCache } from '../../../lib/workspaceCache';
 import { formatSchoolDateTime } from '../../../shared/schoolFormatters';
 import { Button } from '../../../components/ui/Button';
 import { Card, CardDescription, CardTitle } from '../../../components/ui/Card';
@@ -12,8 +13,9 @@ import { getSchoolDashboard } from '../schoolApi';
 import type { SchoolDashboardResponse } from '../schoolTypes';
 
 export function SchoolHomePage() {
-  const [data, setData] = useState<SchoolDashboardResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const cachedDashboard = getWorkspaceCache<SchoolDashboardResponse>('school:dashboard');
+  const [data, setData] = useState<SchoolDashboardResponse | null>(() => cachedDashboard ?? null);
+  const [loading, setLoading] = useState(() => !cachedDashboard);
   const [error, setError] = useState<string | null>(null);
 
   const loadDashboard = useCallback(async () => {
@@ -21,6 +23,7 @@ export function SchoolHomePage() {
       setError(null);
       const res = await getSchoolDashboard();
       setData(res);
+      setWorkspaceCache('school:dashboard', res);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Unable to load your School workspace right now.'

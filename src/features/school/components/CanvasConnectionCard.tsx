@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { formatSchoolDateTime } from '../../../shared/schoolFormatters';
 import { ApiError } from '../../../lib/api';
+import { invalidateWorkspaceCache } from '../../../lib/workspaceCache';
 import { Button } from '../../../components/ui/Button';
 import { Card, CardDescription, CardTitle } from '../../../components/ui/Card';
 import {
@@ -178,9 +179,11 @@ export function CanvasConnectionCard({
         }
       }
 
+      invalidateWorkspaceCache('school:');
       await onUpdated();
     } catch (err) {
       if (accountConnected) {
+        invalidateWorkspaceCache('school:');
         await onUpdated();
       }
       setErrorMessage(
@@ -209,6 +212,7 @@ export function CanvasConnectionCard({
             : 'Canvas courses and materials refreshed.'
         );
       }
+      invalidateWorkspaceCache('school:');
       await onUpdated();
     } catch (err) {
       if (err instanceof ApiError && err.status === 504) {
@@ -217,6 +221,7 @@ export function CanvasConnectionCard({
           setStatusNotice(
             'Courses, syllabus, announcements, and assignments refreshed. Some detailed course materials skipped the server timeout.'
           );
+          invalidateWorkspaceCache('school:');
           await onUpdated();
           return;
         } catch (coreErr) {
@@ -249,6 +254,7 @@ export function CanvasConnectionCard({
           ? 'Canvas disconnected and synced school data was removed.'
           : 'Canvas credentials removed. Previously cached course metadata was kept.'
       );
+      invalidateWorkspaceCache('school:');
       await onUpdated();
     } catch (err) {
       setErrorMessage(

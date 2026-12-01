@@ -1,4 +1,4 @@
-import type { UploadPurpose } from '../shared/schemas';
+import type { EmbeddedDocumentImageMeta, UploadPurpose } from '../shared/schemas';
 import { apiRequest } from './api';
 import { runBrowserOcrForFile, type OcrProgressUpdate } from './ocrClient';
 
@@ -34,6 +34,7 @@ export interface ServerParseResponse {
       pageNumber?: number;
       slideNumber?: number;
     }>;
+    embeddedImages?: EmbeddedDocumentImageMeta[];
     needsOcr: boolean;
     needsOcrPages: number[];
     warnings: string[];
@@ -59,6 +60,7 @@ export interface ProcessedUploadFile {
   ocrText: string;
   combinedText: string;
   segments: ServerParseResponse['parsed']['segments'];
+  embeddedImages: EmbeddedDocumentImageMeta[];
   ocrConfidence?: number;
   lowConfidence?: boolean;
   warnings: string[];
@@ -185,6 +187,7 @@ export async function uploadAndParseFile(input: {
     ocrText,
     combinedText,
     segments: parseResult.parsed.segments,
+    embeddedImages: parseResult.parsed.embeddedImages ?? [],
     ocrConfidence,
     lowConfidence,
     warnings,

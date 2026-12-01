@@ -11,8 +11,21 @@ import {
   type StoredUser,
 } from './types';
 
+interface CachedSessionEntry {
+  value: {
+    session: StoredSession;
+    user: PublicUser;
+    profile: UserProfile;
+  };
+  cachedAt: number;
+}
+
+const SESSION_CACHE_TTL_MS = 5_000;
+const SESSION_CACHE_MAX_ENTRIES = 500;
+
 export class SupabaseAuthRepository implements AuthRepository {
   private readonly client: SupabaseClient;
+  private readonly sessionCache = new Map<string, CachedSessionEntry>();
 
   constructor(supabaseUrl: string, serviceRoleKey: string) {
     this.client = createClient(supabaseUrl, serviceRoleKey, {
@@ -21,6 +34,14 @@ export class SupabaseAuthRepository implements AuthRepository {
         autoRefreshToken: false,
       },
     });
+  }
+
+  private evictUserSessionsFromCache(userId: string): void {
+    for (const [key, entry] of this.sessionCache.entries()) {
+      if (entry.value.user.id === userId) {
+        this.sessionCache.delete(key);
+      }
+    }
   }
 
   private async runAuthQuery<T>(context: string, fn: () => PromiseLike<T>): Promise<T> {
@@ -199,6 +220,8 @@ export class SupabaseAuthRepository implements AuthRepository {
         throw classifySupabaseError('Failed to update theme', error);
       }
 
+      this.evictUserSessionsFromCache(userId);
+
       return {
         userId: data.user_id,
         theme: data.theme as ThemeMode,
@@ -243,6 +266,19 @@ export class SupabaseAuthRepository implements AuthRepository {
     user: PublicUser;
     profile: UserProfile;
   } | null> {
+    const cached = this.sessionCache.get(tokenHash);
+    if (cached) {
+      const expiresAtMs = Date.parse(cached.value.session.expiresAt);
+      if (
+        Date.now() - cached.cachedAt <= SESSION_CACHE_TTL_MS &&
+        Number.isFinite(expiresAtMs) &&
+        expiresAtMs > Date.now()
+      ) {
+        return cached.value;
+      }
+      this.sessionCache.delete(tokenHash);
+    }
+
     return this.runAuthQuery('Failed to validate session', async () => {
       const nowIso = new Date().toISOString();
       const { data: sessionRow, error: sessionErr } = await this.client
@@ -257,18 +293,21 @@ export class SupabaseAuthRepository implements AuthRepository {
       }
       if (!sessionRow) return null;
 
-      const user = await this.findUserById(sessionRow.user_id);
+      const [user, loadedProfile] = await Promise.all([
+        this.findUserById(sessionRow.user_id),
+        this.getProfile(sessionRow.user_id),
+      ]);
       if (!user || user.deletionStatus !== 'active') {
         return null;
       }
 
-      const profile = (await this.getProfile(user.id)) ?? {
+      const profile = loadedProfile ?? {
         userId: user.id,
         theme: 'light' as ThemeMode,
         updatedAt: user.createdAt,
       };
 
-      return {
+      const result = {
         session: {
           id: sessionRow.id,
           userId: sessionRow.user_id,
@@ -284,6 +323,16 @@ export class SupabaseAuthRepository implements AuthRepository {
         },
         profile,
       };
+
+      if (this.sessionCache.size >= SESSION_CACHE_MAX_ENTRIES) {
+        const oldestKey = this.sessionCache.keys().next().value;
+        if (oldestKey) {
+          this.sessionCache.delete(oldestKey);
+        }
+      }
+      this.sessionCache.set(tokenHash, { value: result, cachedAt: Date.now() });
+
+      return result;
     });
   }
 
@@ -299,6 +348,7 @@ export class SupabaseAuthRepository implements AuthRepository {
   }
 
   async revokeSessionByTokenHash(tokenHash: string): Promise<void> {
+    this.sessionCache.delete(tokenHash);
     return this.runAuthQuery('Failed to revoke session', async () => {
       const { error } = await this.client.from('sessions').delete().eq('token_hash', tokenHash);
       if (error) {
@@ -308,6 +358,7 @@ export class SupabaseAuthRepository implements AuthRepository {
   }
 
   async revokeAllUserSessions(userId: string): Promise<void> {
+    this.evictUserSessionsFromCache(userId);
     return this.runAuthQuery('Failed to revoke user sessions', async () => {
       const { error } = await this.client.from('sessions').delete().eq('user_id', userId);
       if (error) {
@@ -353,6 +404,7 @@ export class SupabaseAuthRepository implements AuthRepository {
   }
 
   async markUserPendingDeletion(userId: string): Promise<void> {
+    this.evictUserSessionsFromCache(userId);
     return this.runAuthQuery('Failed to mark account for deletion', async () => {
       const { error } = await this.client
         .from('users')
@@ -366,6 +418,7 @@ export class SupabaseAuthRepository implements AuthRepository {
   }
 
   async purgeUserAuthData(userId: string): Promise<void> {
+    this.evictUserSessionsFromCache(userId);
     return this.runAuthQuery('Failed to purge user auth data', async () => {
       const { error: sessionsErr } = await this.client
         .from('sessions')

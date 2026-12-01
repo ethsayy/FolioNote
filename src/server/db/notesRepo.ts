@@ -60,6 +60,7 @@ export interface NotesRepository {
   deleteGroup(input: { groupId: string; userId: string }): Promise<boolean>;
 
   createNote(input: {
+    id?: string;
     userId: string;
     groupId: string | null;
     title: string;
@@ -118,6 +119,16 @@ export interface NotesRepository {
   }): Promise<NoteRecord | null>;
 
   readDocxBytes(note: NoteRecord): Promise<Buffer>;
+  saveNoteAssets(input: {
+    noteId: string;
+    userId: string;
+    assets: Array<{ fileName: string; mimeType: string; bytes: Buffer }>;
+  }): Promise<void>;
+  readNoteAssetBytes(input: {
+    noteId: string;
+    userId: string;
+    fileName: string;
+  }): Promise<Buffer | null>;
   purgeUserNotesData(userId: string): Promise<void>;
   getTotalActiveNoteUsageCount(userId: string): Promise<number>;
   resetUserNoteLimits(userId: string): Promise<{ releasedCount: number }>;
@@ -508,6 +519,7 @@ export class LocalDevNotesRepository implements NotesRepository {
   }
 
   async createNote(input: {
+    id?: string;
     userId: string;
     groupId: string | null;
     title: string;
@@ -522,7 +534,7 @@ export class LocalDevNotesRepository implements NotesRepository {
     return this.runSerialized(() => {
       const now = new Date().toISOString();
       const record: LocalNotesStoreData['notes'][number] = {
-        id: crypto.randomUUID(),
+        id: input.id ?? crypto.randomUUID(),
         userId: input.userId,
         groupId: input.groupId,
         title: input.title,
@@ -715,6 +727,20 @@ export class LocalDevNotesRepository implements NotesRepository {
         }
       }
 
+      for (const noteId of input.noteIds) {
+        try {
+          const assetsDir = resolveConfinedPath(
+            bucketRoot,
+            path.posix.join(input.userId, 'assets', noteId)
+          );
+          if (fs.existsSync(assetsDir)) {
+            fs.rmSync(assetsDir, { recursive: true, force: true });
+          }
+        } catch {
+          // Ignore asset cleanup errors
+        }
+      }
+
       return { deletedCount };
     });
   }
@@ -822,6 +848,38 @@ export class LocalDevNotesRepository implements NotesRepository {
       throw new Error('DOCX file was not found in storage. Click Retry DOCX export.');
     }
     return fs.readFileSync(filePath);
+  }
+
+  async saveNoteAssets(input: {
+    noteId: string;
+    userId: string;
+    assets: Array<{ fileName: string; mimeType: string; bytes: Buffer }>;
+  }): Promise<void> {
+    if (input.assets.length === 0) return;
+    const bucketRoot = resolveConfinedPath(this.storageRootDir, 'note-exports');
+    const assetsDir = resolveConfinedPath(
+      bucketRoot,
+      path.posix.join(input.userId, 'assets', input.noteId)
+    );
+    fs.mkdirSync(assetsDir, { recursive: true, mode: 0o700 });
+    for (const asset of input.assets) {
+      const target = resolveConfinedPath(assetsDir, asset.fileName);
+      fs.writeFileSync(target, asset.bytes, { mode: 0o600 });
+    }
+  }
+
+  async readNoteAssetBytes(input: {
+    noteId: string;
+    userId: string;
+    fileName: string;
+  }): Promise<Buffer | null> {
+    const bucketRoot = resolveConfinedPath(this.storageRootDir, 'note-exports');
+    const assetPath = resolveConfinedPath(
+      bucketRoot,
+      path.posix.join(input.userId, 'assets', input.noteId, input.fileName)
+    );
+    if (!fs.existsSync(assetPath)) return null;
+    return fs.readFileSync(assetPath);
   }
 
   async purgeUserNotesData(userId: string): Promise<void> {
@@ -1209,6 +1267,7 @@ export class SupabaseNotesRepository implements NotesRepository {
   }
 
   async createNote(input: {
+    id?: string;
     userId: string;
     groupId: string | null;
     title: string;
@@ -1229,6 +1288,7 @@ export class SupabaseNotesRepository implements NotesRepository {
     const { data, error } = await this.client
       .from('notes')
       .insert({
+        ...(input.id ? { id: input.id } : {}),
         user_id: input.userId,
         group_id: input.groupId,
         title: input.title,
@@ -1276,15 +1336,20 @@ export class SupabaseNotesRepository implements NotesRepository {
     return this.mapSupabaseNote(row, group?.name ?? null);
   }
 
-  async listNotesForUser(
+  private async listSlimNotesAndGroups(
     userId: string,
     filters: {
       search?: string;
       groupId?: string | 'ungrouped' | 'all';
       sort?: 'newest' | 'oldest' | 'modified' | 'alpha';
     } = {}
-  ): Promise<NoteSummaryRecord[]> {
-    let query = this.client.from('notes').select('*').eq('user_id', userId);
+  ): Promise<{ summaries: NoteSummaryRecord[]; groups: StudyGroupRecord[] }> {
+    let query = this.client
+      .from('notes')
+      .select(
+        'id, user_id, group_id, title, subject, editor_json, source_refs_json, formatting_profile_id, formatting_profile_name, translated_to_english, docx_storage_path, docx_export_status, docx_export_error, revision, created_at, updated_at'
+      )
+      .eq('user_id', userId);
 
     if (filters.groupId === 'ungrouped') {
       query = query.is('group_id', null);
@@ -1348,6 +1413,18 @@ export class SupabaseNotesRepository implements NotesRepository {
       });
     }
 
+    return { summaries, groups };
+  }
+
+  async listNotesForUser(
+    userId: string,
+    filters: {
+      search?: string;
+      groupId?: string | 'ungrouped' | 'all';
+      sort?: 'newest' | 'oldest' | 'modified' | 'alpha';
+    } = {}
+  ): Promise<NoteSummaryRecord[]> {
+    const { summaries } = await this.listSlimNotesAndGroups(userId, filters);
     return summaries;
   }
 
@@ -1482,14 +1559,21 @@ export class SupabaseNotesRepository implements NotesRepository {
       await this.client.storage.from('note-exports').remove(storagePaths).catch(() => {});
     }
 
+    await Promise.all(
+      ownedIds.map((noteId) =>
+        purgeSupabaseBucketPrefix(this.client, 'note-exports', `${input.userId}/assets/${noteId}`, []).catch(
+          () => {}
+        )
+      )
+    );
+
     return { deletedCount: ownedIds.length };
   }
 
   async getDashboardSummary(userId: string, dailyLimit: number): Promise<DashboardSummary> {
-    const [quota, allNotes, groups] = await Promise.all([
+    const [quota, { summaries: allNotes, groups }] = await Promise.all([
       this.getQuotaStatus(userId, dailyLimit),
-      this.listNotesForUser(userId, { sort: 'modified' }),
-      this.listGroups(userId),
+      this.listSlimNotesAndGroups(userId, { sort: 'modified' }),
     ]);
 
     const topGroups = [...groups]
@@ -1586,6 +1670,40 @@ export class SupabaseNotesRepository implements NotesRepository {
       .download(note.docxStoragePath);
     if (error || !data) {
       throw new Error(`DOCX file not found in storage: ${error?.message ?? 'Missing'}`);
+    }
+    return Buffer.from(await data.arrayBuffer());
+  }
+
+  async saveNoteAssets(input: {
+    noteId: string;
+    userId: string;
+    assets: Array<{ fileName: string; mimeType: string; bytes: Buffer }>;
+  }): Promise<void> {
+    for (const asset of input.assets) {
+      const storagePath = `${input.userId}/assets/${input.noteId}/${asset.fileName}`;
+      const { error } = await this.client.storage
+        .from('note-exports')
+        .upload(storagePath, asset.bytes, {
+          contentType: asset.mimeType,
+          upsert: true,
+        });
+      if (error) {
+        throw new Error(`Failed to persist note image asset: ${error.message}`);
+      }
+    }
+  }
+
+  async readNoteAssetBytes(input: {
+    noteId: string;
+    userId: string;
+    fileName: string;
+  }): Promise<Buffer | null> {
+    const storagePath = `${input.userId}/assets/${input.noteId}/${input.fileName}`;
+    const { data, error } = await this.client.storage
+      .from('note-exports')
+      .download(storagePath);
+    if (error || !data) {
+      return null;
     }
     return Buffer.from(await data.arrayBuffer());
   }

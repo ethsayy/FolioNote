@@ -219,6 +219,7 @@ export interface SafeZipArchive {
   entryNames: string[];
   totalUncompressedBytes: number;
   readTextEntry: (entryName: string, maxBytes?: number) => Promise<string | null>;
+  readBinaryEntry: (entryName: string, maxBytes?: number) => Promise<Buffer | null>;
 }
 
 export function isSafeZipEntryPath(entryName: string, maxDepth = DEFAULT_MAX_ZIP_DEPTH): boolean {
@@ -345,6 +346,15 @@ export async function inspectZipSafely(
         throw new Error(`Archive XML entry exceeds allowed size (${entryName}).`);
       }
       return new TextDecoder('utf-8', { fatal: false }).decode(raw);
+    },
+    readBinaryEntry: async (entryName: string, entryLimit = maxEntryBytes): Promise<Buffer | null> => {
+      const entry = zip.file(entryName);
+      if (!entry) return null;
+      const raw = await entry.async('uint8array');
+      if (raw.byteLength > entryLimit) {
+        throw new Error(`Archive binary entry exceeds allowed size (${entryName}).`);
+      }
+      return Buffer.from(raw);
     },
   };
 }

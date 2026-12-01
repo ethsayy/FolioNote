@@ -1,9 +1,10 @@
 import { ThinkingLevel, Type, type GoogleGenAI } from '@google/genai';
 import { isAllowedNoteImageUrl } from '../../shared/tiptapSanitizer';
 
-export const MAX_TOPIC_IMAGES_PER_NOTE = 3;
+export const MAX_TOPIC_IMAGES_PER_NOTE = 0; // Uncapped: resolve all relevant term/section images
 
 export interface TopicImageRequest {
+  targetKey?: string;
   sectionIndex: number;
   sectionHeading: string;
   sectionSummaryText: string;
@@ -21,6 +22,7 @@ export interface ImageLookupCandidate {
 }
 
 export interface ResolvedTopicImage {
+  targetKey?: string;
   sectionIndex: number;
   src: string;
   alt: string;
@@ -34,6 +36,14 @@ export type ResolveTopicImagesFn = (input: {
   ai?: GoogleGenAI;
   model?: string;
 }) => Promise<Map<number, ResolvedTopicImage>>;
+
+export type ResolveTopicImagesByTargetFn = (input: {
+  noteTitle: string;
+  subject?: string;
+  requests: TopicImageRequest[];
+  ai?: GoogleGenAI;
+  model?: string;
+}) => Promise<Map<string, ResolvedTopicImage>>;
 
 const STOPWORDS = new Set([
   'the',
@@ -283,25 +293,75 @@ async function approveCandidatesWithGemini(input: {
   }
 }
 
-export const resolveTopicImages: ResolveTopicImagesFn = async (input) => {
-  const resolved = new Map<number, ResolvedTopicImage>();
-  const boundedRequests = input.requests
-    .filter((r) => r.imageQuery.trim().length >= 2)
-    .slice(0, MAX_TOPIC_IMAGES_PER_NOTE);
+const IMAGE_FETCH_CONCURRENCY = 5;
 
-  if (boundedRequests.length === 0) {
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  async function runWorker(): Promise<void> {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      results[currentIndex] = await worker(items[currentIndex], currentIndex);
+    }
+  }
+
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
+
+function normalizeImageQuery(query: string): string {
+  return query.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export const resolveTopicImagesByTarget: ResolveTopicImagesByTargetFn = async (input) => {
+  const resolved = new Map<string, ResolvedTopicImage>();
+  const validRequests = input.requests.filter((r) => r.imageQuery.trim().length >= 2);
+  if (validRequests.length === 0) {
     return resolved;
   }
 
-  const fetched = await Promise.all(
-    boundedRequests.map(async (req) => {
+  // Group requests by normalized query so identical terms only hit Wikipedia/Gemini once
+  const queryGroups = new Map<
+    string,
+    {
+      representative: TopicImageRequest;
+      requests: TopicImageRequest[];
+    }
+  >();
+
+  for (const req of validRequests) {
+    const norm = normalizeImageQuery(req.imageQuery);
+    const existing = queryGroups.get(norm);
+    if (existing) {
+      existing.requests.push(req);
+    } else {
+      queryGroups.set(norm, {
+        representative: req,
+        requests: [req],
+      });
+    }
+  }
+
+  const groupEntries = Array.from(queryGroups.entries());
+
+  const fetched = await runWithConcurrency(
+    groupEntries,
+    IMAGE_FETCH_CONCURRENCY,
+    async ([normQuery, group], queryIdx) => {
       try {
-        const candidate = await fetchWikipediaCandidate(req.imageQuery);
-        return candidate ? { ...req, candidate } : null;
+        const candidate = await fetchWikipediaCandidate(group.representative.imageQuery);
+        return candidate ? { normQuery, queryIdx, group, candidate } : null;
       } catch {
         return null;
       }
-    })
+    }
   );
 
   const nonNull = fetched.filter((item): item is NonNullable<typeof item> => item !== null);
@@ -309,39 +369,72 @@ export const resolveTopicImages: ResolveTopicImagesFn = async (input) => {
     return resolved;
   }
 
-  const approvedSet =
+  const approvedQueryIndices =
     input.ai && input.model
       ? await approveCandidatesWithGemini({
           noteTitle: input.noteTitle,
           subject: input.subject,
-          items: nonNull,
+          items: nonNull.map((entry) => ({
+            sectionIndex: entry.queryIdx,
+            sectionHeading: entry.group.representative.sectionHeading,
+            sectionSummaryText: entry.group.representative.sectionSummaryText,
+            imageQuery: entry.group.representative.imageQuery,
+            candidate: entry.candidate,
+          })),
           ai: input.ai,
           model: input.model,
         })
-      : new Set(nonNull.map((item) => item.sectionIndex));
+      : new Set(nonNull.map((entry) => entry.queryIdx));
 
-  const seenUrls = new Set<string>();
-  const approvedItems = nonNull.filter((item) => approvedSet.has(item.sectionIndex));
+  const approvedEntries = nonNull.filter((entry) => approvedQueryIndices.has(entry.queryIdx));
+  if (approvedEntries.length === 0) {
+    return resolved;
+  }
 
-  const reachabilityResults = await Promise.all(
-    approvedItems.map(async (item) => ({
-      item,
-      reachable: await verifyImageReachable(item.candidate.imageUrl),
-    }))
+  const reachabilityResults = await runWithConcurrency(
+    approvedEntries,
+    IMAGE_FETCH_CONCURRENCY,
+    async (entry) => ({
+      entry,
+      reachable: await verifyImageReachable(entry.candidate.imageUrl),
+    })
   );
 
-  for (const { item, reachable } of reachabilityResults) {
+  for (const { entry, reachable } of reachabilityResults) {
     if (!reachable) continue;
-    if (seenUrls.has(item.candidate.imageUrl)) continue;
-    seenUrls.add(item.candidate.imageUrl);
-
-    resolved.set(item.sectionIndex, {
-      sectionIndex: item.sectionIndex,
-      src: item.candidate.imageUrl,
-      alt: item.candidate.title,
-      caption: item.imageCaption?.trim() || `${item.candidate.title}${item.candidate.description ? ` — ${item.candidate.description}` : ''}`,
-    });
+    for (const req of entry.group.requests) {
+      const targetKey = req.targetKey ?? `section:${req.sectionIndex}`;
+      if (resolved.has(targetKey)) continue;
+      resolved.set(targetKey, {
+        targetKey,
+        sectionIndex: req.sectionIndex,
+        src: entry.candidate.imageUrl,
+        alt: entry.candidate.title,
+        caption:
+          req.imageCaption?.trim() ||
+          `${entry.candidate.title}${entry.candidate.description ? ` — ${entry.candidate.description}` : ''}`,
+      });
+    }
   }
 
   return resolved;
+};
+
+export const resolveTopicImages: ResolveTopicImagesFn = async (input) => {
+  const keyedRequests = input.requests.map((r) => ({
+    ...r,
+    targetKey: r.targetKey ?? `section:${r.sectionIndex}`,
+  }));
+  const byTarget = await resolveTopicImagesByTarget({
+    ...input,
+    requests: keyedRequests,
+  });
+
+  const bySection = new Map<number, ResolvedTopicImage>();
+  for (const item of byTarget.values()) {
+    if (!bySection.has(item.sectionIndex)) {
+      bySection.set(item.sectionIndex, item);
+    }
+  }
+  return bySection;
 };
