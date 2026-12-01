@@ -19,20 +19,24 @@ import {
   selectBestWikipediaCandidate,
 } from '../ai/imageResolver';
 import {
+  buildNotePromptForChunk,
   buildSystemInstruction,
   normalizeRawStudyNoteResponse,
 } from '../ai/noteGenerator';
-import { buildSourceChunks } from '../ai/sourceChunker';
+import { buildSourceChunks, DEFAULT_MAX_CHUNK_CHARS } from '../ai/sourceChunker';
 import { LocalDevAuthRepository } from '../db/localDevRepo';
 import { LocalDevNotesRepository } from '../db/notesRepo';
 import { LocalDevWorkspaceRepository } from '../db/workspaceRepo';
 import { loadServerConfig } from '../env';
 import { generateDocxBufferFromNote, sanitizeDocxFilename } from '../export/docxGenerator';
 import {
+  applyDefaultStudyNotesRules,
   DEFAULT_STUDY_NOTES_BOLD_KEYWORDS_RULE,
   DEFAULT_STUDY_NOTES_EXHAUSTIVE_RULE,
+  DEFAULT_STUDY_NOTES_TABLES_STYLE,
   DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE,
 } from '../formatting/builtinReferences';
+import { parseDocumentBuffer } from '../parsers/documentParser';
 
 const SAMPLE_STUDY_NOTE: StudyNote = {
   version: 1,
@@ -1239,4 +1243,244 @@ test('Default Study Notes enforces exhaustive terms, bold keywords, and 11pt bol
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Lossless coverage rules, table normalization, DOCX w:sdt extraction, and chunking defaults', async () => {
+  assert.ok(DEFAULT_MAX_CHUNK_CHARS <= 14_000);
+
+  // applyDefaultStudyNotesRules ensures "Not used" / "Unverified" never instructs Gemini to drop tables
+  const patchedProfile = applyDefaultStudyNotesRules({
+    name: 'Some Imported Profile',
+    headingHierarchy: ['H1', 'H2'],
+    organization: 'Compact outline',
+    definitions: 'Short terms only',
+    lists: ['bulleted'],
+    examples: false,
+    tables: 'Not used',
+    summarySection: true,
+    tone: 'Academic',
+    formattingRules: ['Keep lists brief'],
+  });
+  assert.equal(patchedProfile.examples, true);
+  assert.equal(patchedProfile.tables, DEFAULT_STUDY_NOTES_TABLES_STYLE);
+
+  const sysPrompt = buildSystemInstruction({
+    formattingProfile: patchedProfile,
+    translateToEnglish: false,
+    includeImages: false,
+    customInstructions: 'Keep SWOT matrix intact and add a mnemonic.',
+  });
+  assert.match(sysPrompt, /MANDATORY LOSSLESS COVERAGE RULE/i);
+  assert.match(sysPrompt, /TABLE & LIST RETENTION RULE/i);
+  assert.match(sysPrompt, /NEVER output a bare list of term or category names/i);
+  assert.match(sysPrompt, /CUSTOM USER INSTRUCTIONS RULE/i);
+
+  const chunkPrompt = buildNotePromptForChunk({
+    title: 'Lesson 8: Factors Towards Career Planning',
+    formattingProfile: patchedProfile,
+    customInstructions: 'Include all tables IV and V verbatim with bold key terms.',
+    chunk: {
+      chunkIndex: 1,
+      totalChunks: 2,
+      content: 'IV. Available Opportunities and Possible Challenges\n| Opportunity | Challenge |\n| --- | --- |\n| Scholarships | Tuition |',
+    },
+  });
+  assert.match(chunkPrompt, /<custom_instructions>/);
+  assert.match(chunkPrompt, /Include all tables IV and V verbatim/);
+  assert.match(chunkPrompt, /Cover 100% of every section, subsection, table, row, list, example/i);
+
+  // normalizeRawStudyNoteResponse handles definition text fallback and bolded table cells
+  const normalized = normalizeRawStudyNoteResponse(
+    {
+      title: 'Lesson 8',
+      sections: [
+        {
+          heading: 'II. Factors That Influence Career Planning',
+          level: 1,
+          blocks: [
+            {
+              type: 'definition',
+              term: 'Interests',
+              text: 'Activities or subjects you **enjoy** (e.g. music, science, sports).',
+            },
+          ],
+        },
+        {
+          heading: 'IV. Available Opportunities and Possible Challenges',
+          level: 1,
+          blocks: [
+            {
+              type: 'table',
+              headers: ['Opportunities', 'Possible Challenges'],
+              rows: [
+                ['**Scholarships** and financial grants', '**Limited financial resources** for tuition'],
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    'Lesson 8',
+    new Set(['handout.docx'])
+  );
+  assert.equal(normalized.sections.length, 2);
+  assert.equal(normalized.sections[0].blocks[0].type, 'definition');
+  if (normalized.sections[0].blocks[0].type === 'definition') {
+    assert.match(normalized.sections[0].blocks[0].explanation, /\*\*enjoy\*\*/);
+  }
+  assert.equal(normalized.sections[1].blocks[0].type, 'table');
+
+  // DOCX parser extracts paragraphs and tables nested inside w:sdt content controls
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>');
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:r><w:t>I. What is Career Planning?</w:t></w:r></w:p>
+        <w:sdt>
+          <w:sdtContent>
+            <w:p><w:r><w:t>IV. Available Opportunities and Possible Challenges</w:t></w:r></w:p>
+            <w:tbl>
+              <w:tr>
+                <w:tc><w:p><w:r><w:t>Opportunities</w:t></w:r></w:p></w:tc>
+                <w:tc><w:p><w:r><w:t>Challenges</w:t></w:r></w:p></w:tc>
+              </w:tr>
+              <w:tr>
+                <w:tc><w:p><w:r><w:t>Scholarships</w:t></w:r></w:p></w:tc>
+                <w:tc><w:p><w:r><w:t>Tuition cost</w:t></w:r></w:p></w:tc>
+              </w:tr>
+            </w:tbl>
+          </w:sdtContent>
+        </w:sdt>
+      </w:body>
+    </w:document>`
+  );
+  const docxBuf = await zip.generateAsync({ type: 'nodebuffer' });
+  const parsedDocx = await parseDocumentBuffer({ buffer: docxBuf, fileName: 'handout.docx' });
+  assert.match(parsedDocx.text, /I\. What is Career Planning\?/);
+  assert.match(parsedDocx.text, /IV\. Available Opportunities and Possible Challenges/);
+  assert.match(parsedDocx.text, /\| Scholarships \| Tuition cost \|/);
+  assert.equal(parsedDocx.stats.tables, 1);
+});
+
+test('POST /api/notes/generate validates and forwards customInstructions', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folionote-custom-instr-'));
+  const authRepo = new LocalDevAuthRepository(path.join(tmpDir, 'auth.json'));
+  const workspaceRepo = new LocalDevWorkspaceRepository(path.join(tmpDir, 'ws'));
+  const notesRepo = new LocalDevNotesRepository(path.join(tmpDir, 'notes'));
+  const config = loadServerConfig({
+    NODE_ENV: 'test',
+    APP_URL: 'http://127.0.0.1:3000',
+    ALLOW_LOCAL_DEV_STORE: 'true',
+  });
+
+  const capturedInstructions: Array<string | undefined> = [];
+  const app = createApp({
+    repo: authRepo,
+    workspaceRepo,
+    notesRepo,
+    config,
+    notesDeps: {
+      generateStudyNote: async (input) => {
+        capturedInstructions.push(input.customInstructions);
+        return {
+          ...SAMPLE_STUDY_NOTE,
+          title: input.title,
+        };
+      },
+    },
+  });
+
+  const server = app.listen(0);
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const reg = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote' },
+      body: JSON.stringify({
+        username: 'custom_instr_user',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+        theme: 'light',
+      }),
+    });
+    assert.equal(reg.status, 201);
+    const cookie = (reg.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const intentRes = await fetch(`${baseUrl}/api/uploads/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookie },
+      body: JSON.stringify({
+        purpose: 'source_material',
+        fileName: 'career.txt',
+        mimeType: 'text/plain',
+        sizeBytes: 32,
+      }),
+    });
+    const intent = (await intentRes.json()) as {
+      upload: { id: string };
+      uploadTarget: { uploadUrl: string };
+    };
+    await fetch(`${baseUrl}${intent.uploadTarget.uploadUrl}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'text/plain', 'X-Requested-With': 'FolioNote', Cookie: cookie },
+      body: 'Career planning handout content.',
+    });
+
+    // 1. Valid customInstructions is trimmed and forwarded
+    const okRes = await fetch(`${baseUrl}/api/notes/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookie },
+      body: JSON.stringify({
+        title: 'Career Notes',
+        formattingProfileId: 'default-study-notes',
+        translateToEnglish: false,
+        customInstructions: '  Keep tables IV and V complete and add memory tips.  ',
+        idempotencyKey: 'custom_instr_key_1',
+        sources: [{ uploadId: intent.upload.id, fileName: 'career.txt', text: 'Career planning handout content.' }],
+      }),
+    });
+    assert.equal(okRes.status, 201);
+    assert.equal(capturedInstructions[0], 'Keep tables IV and V complete and add memory tips.');
+
+    // 2. Whitespace-only customInstructions normalizes to undefined
+    const blankRes = await fetch(`${baseUrl}/api/notes/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookie },
+      body: JSON.stringify({
+        title: 'Career Notes 2',
+        formattingProfileId: 'default-study-notes',
+        translateToEnglish: false,
+        customInstructions: '    ',
+        idempotencyKey: 'custom_instr_key_2',
+        sources: [{ uploadId: intent.upload.id, fileName: 'career.txt', text: 'Career planning handout content.' }],
+      }),
+    });
+    assert.equal(blankRes.status, 201);
+    assert.equal(capturedInstructions[1], undefined);
+
+    // 3. Over-limit customInstructions (>1500 chars) returns 400
+    const tooLongRes = await fetch(`${baseUrl}/api/notes/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FolioNote', Cookie: cookie },
+      body: JSON.stringify({
+        title: 'Career Notes 3',
+        formattingProfileId: 'default-study-notes',
+        translateToEnglish: false,
+        customInstructions: 'x'.repeat(1501),
+        idempotencyKey: 'custom_instr_key_3',
+        sources: [{ uploadId: intent.upload.id, fileName: 'career.txt', text: 'Career planning handout content.' }],
+      }),
+    });
+    assert.equal(tooLongRes.status, 400);
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 

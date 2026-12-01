@@ -219,13 +219,16 @@ export const DEFAULT_STUDY_NOTES_TYPOGRAPHY_RULE =
   'Strictly use Century Gothic font: 14pt for headers, 12pt for terms, and 11pt for descriptions';
 
 export const DEFAULT_STUDY_NOTES_EXHAUSTIVE_RULE =
-  'Exhaustive term coverage: define every term, concept, and vocabulary item in the source without omitting minor items';
+  'Exhaustive coverage: preserve 100% of sections, subsections, tables, rows, lists, examples, reminders, and every term with its full meaning and examples';
 
 export const DEFAULT_STUDY_NOTES_BOLD_KEYWORDS_RULE =
   'Strictly bold core memorization keywords inside concise, clutter-free descriptions for rapid recall';
 
 export const DEFAULT_STUDY_NOTES_DEFINITIONS_STYLE =
-  'Every term at 12pt bold followed by a concise, clutter-free 11pt description with core keywords strictly bolded';
+  'Every term at 12pt bold followed by its complete 11pt meaning, examples, and bolded recall keywords — never list bare term names without explanations';
+
+export const DEFAULT_STUDY_NOTES_TABLES_STYLE =
+  'Preserve all comparison, mapping, and factor tables intact with every row and **bolded** key phrases inside cells';
 
 export function applyDefaultStudyNotesRules(profile: FormattingProfileJson): FormattingProfileJson {
   const coreRules = [
@@ -239,10 +242,19 @@ export function applyDefaultStudyNotesRules(profile: FormattingProfileJson): For
     ...profile.formattingRules.filter((r) => !coreSet.has(r)),
   ].slice(0, 15);
 
+  const rawTables = (profile.tables ?? '').trim();
+  const normalizedTables =
+    !rawTables ||
+    /^(none|not used|no tables|rare|minimal|avoid|unverified)/i.test(rawTables)
+      ? DEFAULT_STUDY_NOTES_TABLES_STYLE
+      : `${rawTables.replace(/\.+$/, '')}; ${DEFAULT_STUDY_NOTES_TABLES_STYLE}`.slice(0, 200);
+
   return {
     ...profile,
     name: 'Default Study Notes',
     definitions: DEFAULT_STUDY_NOTES_DEFINITIONS_STYLE,
+    examples: true,
+    tables: normalizedTables,
     formattingRules: mergedRules,
   };
 }
@@ -255,7 +267,7 @@ export function createPendingBuiltinProfileJson(detailNote: string): FormattingP
     definitions: DEFAULT_STUDY_NOTES_DEFINITIONS_STYLE,
     lists: ['bulleted'],
     examples: true,
-    tables: 'Unverified — awaiting complete reference analysis',
+    tables: DEFAULT_STUDY_NOTES_TABLES_STYLE,
     summarySection: true,
     tone: 'clear, student-friendly, academically accurate',
     formattingRules: [

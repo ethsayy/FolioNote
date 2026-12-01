@@ -150,6 +150,29 @@ function parseDocxParagraph(pItem: unknown): {
   };
 }
 
+function collectDocxCellParagraphs(nodes: unknown[]): string[] {
+  const cellParagraphs: string[] = [];
+  for (const node of nodes) {
+    if (!node || typeof node !== 'object') continue;
+    const rec = node as Record<string, unknown>;
+    if ('w:p' in rec) {
+      const p = parseDocxParagraph(node);
+      if (p.text) cellParagraphs.push(p.text);
+    } else if ('w:sdt' in rec) {
+      const sdtChildren = getElementChildren(node, 'w:sdt');
+      for (const sChild of sdtChildren) {
+        if (sChild && typeof sChild === 'object' && 'w:sdtContent' in (sChild as Record<string, unknown>)) {
+          cellParagraphs.push(...collectDocxCellParagraphs(getElementChildren(sChild, 'w:sdtContent')));
+        }
+      }
+    } else if ('w:tbl' in rec) {
+      const nestedTable = parseDocxTable(node);
+      if (nestedTable) cellParagraphs.push(nestedTable.replace(/\n/g, ' / '));
+    }
+  }
+  return cellParagraphs;
+}
+
 function parseDocxTable(tblItem: unknown): string {
   const tblChildren = getElementChildren(tblItem, 'w:tbl');
   const rows: string[] = [];
@@ -163,11 +186,7 @@ function parseDocxTable(tblItem: unknown): string {
       const tcChildren = getElementChildren(trChild, 'w:tc');
       if (tcChildren.length === 0) continue;
 
-      const cellParagraphs: string[] = [];
-      for (const tcChild of tcChildren) {
-        const p = parseDocxParagraph(tcChild);
-        if (p.text) cellParagraphs.push(p.text);
-      }
+      const cellParagraphs = collectDocxCellParagraphs(tcChildren);
       cells.push(cellParagraphs.join(' / ').replace(/\|/g, '\\|'));
     }
 
@@ -208,29 +227,39 @@ async function parseDocx(buffer: Buffer): Promise<ParsedDocumentResult> {
   let tables = 0;
   let lists = 0;
 
-  for (const child of bodyChildren) {
-    if (!child || typeof child !== 'object') continue;
-    const rec = child as Record<string, unknown>;
-    if ('w:p' in rec) {
-      const p = parseDocxParagraph(child);
-      if (!p.text) continue;
-      if (p.headingLevel) {
-        headings += 1;
-        lines.push(`${'#'.repeat(p.headingLevel)} ${p.text}`);
-      } else if (p.isListItem) {
-        lists += 1;
-        lines.push(`- ${p.text}`);
-      } else {
-        lines.push(p.text);
-      }
-    } else if ('w:tbl' in rec) {
-      const tableMd = parseDocxTable(child);
-      if (tableMd) {
-        tables += 1;
-        lines.push(tableMd);
+  const walkBodyNodes = (nodes: unknown[]) => {
+    for (const child of nodes) {
+      if (!child || typeof child !== 'object') continue;
+      const rec = child as Record<string, unknown>;
+      if ('w:p' in rec) {
+        const p = parseDocxParagraph(child);
+        if (!p.text) continue;
+        if (p.headingLevel) {
+          headings += 1;
+          lines.push(`${'#'.repeat(p.headingLevel)} ${p.text}`);
+        } else if (p.isListItem) {
+          lists += 1;
+          lines.push(`- ${p.text}`);
+        } else {
+          lines.push(p.text);
+        }
+      } else if ('w:tbl' in rec) {
+        const tableMd = parseDocxTable(child);
+        if (tableMd) {
+          tables += 1;
+          lines.push(tableMd);
+        }
+      } else if ('w:sdt' in rec) {
+        for (const sdtChild of getElementChildren(child, 'w:sdt')) {
+          if (sdtChild && typeof sdtChild === 'object' && 'w:sdtContent' in (sdtChild as Record<string, unknown>)) {
+            walkBodyNodes(getElementChildren(sdtChild, 'w:sdtContent'));
+          }
+        }
       }
     }
-  }
+  };
+
+  walkBodyNodes(bodyChildren);
 
   const text = truncateSafely(lines.join('\n\n'), warnings);
   if (!text) {

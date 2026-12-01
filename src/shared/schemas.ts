@@ -198,6 +198,13 @@ export const updateFormattingProfileSchema = z.object({
     .optional(),
 });
 
+export const customInstructionsSchema = z
+  .string()
+  .transform((v) => v.trim())
+  .refine((v) => v.length <= 1500, 'Custom instructions must be 1,500 characters or fewer.')
+  .transform((v) => (v.length > 0 ? v : undefined))
+  .optional();
+
 export const noteCreationOptionsSchema = z.object({
   title: z.string().trim().min(1).max(160),
   formattingProfileId: z.string().min(1),
@@ -205,6 +212,7 @@ export const noteCreationOptionsSchema = z.object({
   newGroupName: z.string().trim().max(60).optional(),
   translateToEnglish: z.boolean().default(false),
   includeImages: z.boolean().default(false),
+  customInstructions: customInstructionsSchema,
 });
 
 export type NoteCreationOptions = z.infer<typeof noteCreationOptionsSchema>;
@@ -300,6 +308,7 @@ export const generateNotesRequestSchema = z.object({
   newGroupName: z.string().trim().max(60).optional(),
   translateToEnglish: z.boolean().default(false),
   includeImages: z.boolean().default(false),
+  customInstructions: customInstructionsSchema,
   idempotencyKey: z
     .string()
     .trim()

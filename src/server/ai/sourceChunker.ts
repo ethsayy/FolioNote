@@ -19,7 +19,7 @@ export interface SourceChunk {
   sourceFiles: string[];
 }
 
-export const DEFAULT_MAX_CHUNK_CHARS = 36_000;
+export const DEFAULT_MAX_CHUNK_CHARS = 12_000;
 export const DEFAULT_MAX_TOTAL_SOURCE_CHARS = 240_000;
 
 function sanitizeTagBoundaries(raw: string): string {

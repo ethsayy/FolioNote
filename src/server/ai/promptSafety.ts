@@ -1,7 +1,7 @@
 const CONTROL_AND_BIDI_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g;
 
 const DELIMITER_TAG_RE =
-  /<\s*\/?\s*(?:untrusted_[a-z0-9_]*|source_material|formatting_profile|study_notes|note|reference_sample|system|system_instruction|instructions?|developer|assistant|user|prompt|context|tool_call|tool_response)\b(?:[^>]*>|$)/gi;
+  /<\s*\/?\s*(?:untrusted_[a-z0-9_]*|source_material|formatting_profile|custom_instructions|study_notes|note|reference_sample|system|system_instruction|instructions?|developer|assistant|user|prompt|context|tool_call|tool_response)\b(?:[^>]*>|$)/gi;
 
 /**
  * Strips invisible control characters and Unicode bidirectional override

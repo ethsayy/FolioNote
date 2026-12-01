@@ -83,6 +83,7 @@ export function HomePage() {
   const [formattingProfileId, setFormattingProfileId] = useState('default-study-notes');
   const [translateToEnglish, setTranslateToEnglish] = useState(false);
   const [includeImages, setIncludeImages] = useState(false);
+  const [customInstructions, setCustomInstructions] = useState('');
 
   const [profiles, setProfiles] = useState<FormattingProfileRecord[]>([]);
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
@@ -327,6 +328,7 @@ export function HomePage() {
           newGroupName: groupChoice === 'new' ? newGroupName.trim() : undefined,
           translateToEnglish,
           includeImages,
+          customInstructions: customInstructions.trim() || undefined,
           idempotencyKey: pendingIdempotencyKeyRef.current,
           sources: sourcesPayload,
         }),
@@ -617,6 +619,32 @@ export function HomePage() {
                     </span>
                   </div>
                 ) : null}
+
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="home-custom-instructions"
+                      className="block text-sm font-medium text-[var(--text-primary)]"
+                    >
+                      Custom instructions (optional)
+                    </label>
+                    <span className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+                      {customInstructions.length} / 1,500
+                    </span>
+                  </div>
+                  <textarea
+                    id="home-custom-instructions"
+                    rows={3}
+                    maxLength={1500}
+                    value={customInstructions}
+                    onChange={(e) => {
+                      resetIdempotencyKey();
+                      setCustomInstructions(e.target.value);
+                    }}
+                    placeholder="Optional guidance for Gemini — e.g. keep all comparison tables side by side, include quick memory mnemonics, or emphasize clinical scenarios."
+                    className="mt-1.5 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/65 focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
+                  />
+                </div>
               </div>
             </div>
 
